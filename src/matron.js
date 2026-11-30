@@ -36,9 +36,10 @@ Matron.prototype.devAdded = function(dev) {
         this.devices[dev.attr.port] = new CornellTagXCVR(this, dev, null);
     }
     
-    // DigiBabel and NanoBabel share the same USB VID:PID (0403:6015); probe to identify
+    // DigiBabel and NanoBabel share the same USB VID:PID (0403:6015); probe to identify.
+    // Pass the DigiBabel RF settings through; LotekProbe hands them to the receiver it creates.
     if (dev.attr.type == "DigiBabel") {
-        this.devices[dev.attr.port] = new LotekProbe(this, dev, null);
+        this.devices[dev.attr.port] = new LotekProbe(this, dev, Acquisition.digibabel);
     }
 };
 

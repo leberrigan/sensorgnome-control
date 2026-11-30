@@ -36,6 +36,18 @@
 //       (width=8, poly=0x07, init=0x00),
 //     0 when the embedded CRC does not match (new 6-byte schema),
 //    -1 for old 5-byte schema detections that carry no embedded CRC.
+//
+//   RF configuration ("Set RF parameters", COMMAND_CODE 0x0B, OPERATION_CODE 0x00)
+//   carries an 8-byte payload:
+//     - Byte 0:    sync word size, in bytes (1..4)
+//     - Bytes 1-4: sync word bytes, in order, zero padded out to 4 bytes
+//                  (CTT uses 0xD391, Lotek uses 0x8877)
+//     - Byte 5:    frequency deviation (device units; 0x32 = 50)
+//     - Byte 6:    bit rate (device units; 0x64 = 100, i.e. 100 kbps)
+//     - Byte 7:    extended payload format enable, 0x01 = on, 0x00 = off
+//   The device acknowledges by echoing the request payload back verbatim.  The RF
+//   module must then be reset (COMMAND_CODE 0x11) for the new parameters to take
+//   effect.
 
 const {SerialPort} = require('serialport')
 
@@ -46,7 +58,17 @@ let debugId = 1
 
 // Debug switch: set to true to log every raw received serial chunk as hex.
 const DEBUG_RAW_HEX = false
-const ENABLE_EXTENDED_PAYLOAD = true
+
+// Supported over-the-air encodings.  These select the frequency deviation and bit
+// rate written by the "Set RF parameters" command.
+const ENCODING_CTT = 'ctt'
+const ENCODING_LOTEK = 'lotek'
+
+// Default RF configuration.  Both are overridable per device through the options
+// object handed to the constructor: options.encoding ('ctt' | 'lotek') and
+// options.extendedPayload (boolean, also accepted as options.extended_payload).
+const DEFAULT_ENCODING = ENCODING_CTT
+const DEFAULT_EXTENDED_PAYLOAD = true
 
 // Protocol constants
 const START_FLAG = 0x3C  // '<'
@@ -64,16 +86,39 @@ const READ_CFG_OP_CODE = 0x01 // Operation code to read config (used with DET_ON
 const READ_CFG_PL = 0x00 // Command payload to read current config (returns current config in ACK payload)
 // Bytes to disable LED blinking during detections (Lotek notes that LED blinking can reduce the max detection rate)
 const LED_OFF_CMD_CODE = 0x0E // Command code
-// Extended payload enabled command payload bytes
-const EXT_PL_CMD_CODE = 0x0B // Command code
-const EXT_PL_ON_PL = Buffer.from('04AAAAD391191901', 'hex')
-const EXT_PL_OFF_PL = Buffer.from('04AAAAD391191900', 'hex')
+// Bytes to reset RF module. Required for new RF parameters to take effect.
+const RF_MODULE_RESET_CODE = 0x11 // Command code
+const RF_MODULE_RESET_PL = 0x01 // Command payload
+// Firmware builds differ in how they acknowledge an RF module reset: some reply
+// with 0xFE, others echo back the RF parameters that were just set. Both are
+// accepted, so the echo form is checked against the payload actually sent rather
+// than against a fixed literal.
+const RF_MODULE_RESET_ACK_PL = 0xFE // Expected ACK payload on firmware that replies 0xFE
+// Settle time after an RF module reset, before further commands are sent.
+const RF_MODULE_RESET_SETTLE_MS = 500
+// "Set RF parameters": sets sync word, frequency deviation, bit rate and whether
+// the extended payload format is used. See the payload layout in the file header.
+const RF_PARAMS_CMD_CODE = 0x0B // Command code
+const RF_SYNC_WORD_FIELD_LEN = 4 // Width of the sync word field in the payload
+// Per-encoding RF parameters. syncWord holds the sync word bytes in transmission
+// order; its length becomes the sync word size byte, and the field is zero padded
+// out to RF_SYNC_WORD_FIELD_LEN bytes in the payload.
+const RF_ENCODING_PARAMS = {
+  [ENCODING_CTT]: {
+    syncWord: Buffer.from([0xD3, 0x91]),
+    freqDeviation: 0x19,
+    bitRate: 0x19,
+  },
+  [ENCODING_LOTEK]: {
+    syncWord: Buffer.from([0x88, 0x77]),
+    freqDeviation: 0x32,
+    bitRate: 0x64,
+  },
+}
 // Expected payload bytes in the ACK responses to the above commands
 const DET_ON_ACK_PL = 0xFE
 const DET_OFF_ACK_PL = 0xFF
 const LED_OFF_ACK_PL = 0xFE
-const EXT_PL_ON_ACK_PL = EXT_PL_ON_PL
-const EXT_PL_OFF_ACK_PL = EXT_PL_OFF_PL
 // Timeout for ACK responses
 const CMD_ACK_TIMEOUT_MS = 2000
 
@@ -180,6 +225,45 @@ function buildFrame(messageCode, commandCode, operationCode, payload) {
   ])
 }
 
+function delay(ms) {
+  // Await a fixed settle time between commands.
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function buildRfParamsPayload(encoding, extendedPayload) {
+  // Build the 8-byte "Set RF parameters" payload for one encoding/payload-format pair.
+  const params = RF_ENCODING_PARAMS[encoding]
+  if (!params) {
+    throw new Error(`Unknown DigiBabel encoding '${encoding}'; expected one of ` +
+                    Object.keys(RF_ENCODING_PARAMS).join(', '))
+  }
+  const syncWord = params.syncWord
+  if (syncWord.length < 1 || syncWord.length > RF_SYNC_WORD_FIELD_LEN) {
+    throw new Error(`Sync word for '${encoding}' must be 1..${RF_SYNC_WORD_FIELD_LEN} bytes, ` +
+                    `got ${syncWord.length}`)
+  }
+
+  // 8 bytes: sync word size + sync word field + deviation + bit rate + payload enable.
+  // Zero-filled, so a sync word shorter than the field stays zero padded.
+  const payload = Buffer.alloc(4 + RF_SYNC_WORD_FIELD_LEN)
+  payload[0] = syncWord.length & 0xFF
+  syncWord.copy(payload, 1)
+  payload[1 + RF_SYNC_WORD_FIELD_LEN] = params.freqDeviation & 0xFF
+  payload[2 + RF_SYNC_WORD_FIELD_LEN] = params.bitRate & 0xFF
+  payload[3 + RF_SYNC_WORD_FIELD_LEN] = extendedPayload ? 0x01 : 0x00
+  return payload
+}
+
+function normalizeEncoding(encoding, port) {
+  // Accept any case/padding; fall back to the default rather than failing device bring-up.
+  if (encoding == null) return DEFAULT_ENCODING
+  const normalized = String(encoding).trim().toLowerCase()
+  if (RF_ENCODING_PARAMS[normalized]) return normalized
+  console.log(`Unknown DigiBabel encoding '${encoding}' on port ${port}; ` +
+              `falling back to '${DEFAULT_ENCODING}'`)
+  return DEFAULT_ENCODING
+}
+
 function normalizePayload(payload) {
   // Require a Buffer so callers make payload size explicit at the call site.
   if (Buffer.isBuffer(payload)) {
@@ -197,6 +281,15 @@ class DigiBabel {
     this.dev = dev
     this.options = options ?? {}
     this.debugRawHex = !!(this.options.debugRawHex ?? this.options.debug_raw_hex ?? DEBUG_RAW_HEX)
+    // RF configuration: over-the-air encoding, and whether the extended payload
+    // format is used. Both fall back to the module-level defaults when unset.
+    this.encoding = normalizeEncoding(
+      this.options.encoding ?? this.options.digibabelEncoding ?? this.options.digibabel_encoding,
+      dev?.attr?.port ?? '?')
+    this.extendedPayload = !!(this.options.extendedPayload ??
+                              this.options.extended_payload ??
+                              DEFAULT_EXTENDED_PAYLOAD)
+    this.reconfiguring = false // guards against overlapping reconfigure runs
     this.sp = null // opened serial device
     this.buffer = Buffer.alloc(0) // buffer for incoming data
     this.retries = 0 // number of retries opening the device
@@ -205,6 +298,9 @@ class DigiBabel {
     this.fwVersion = 0 // 0 = no READ_CFG support, 1+ = READ_CFG responded with config payload
 
     this.matron.on("devRemoved", (dev) => this.devRemoved(dev))
+    // Re-apply RF settings when the acquisition config changes, so a dashboard
+    // change takes effect without replugging the receiver.
+    this.matron.on("acquisition", (config) => this.applyAcquisitionConfig(config))
 
     this.init_sp()
   }
@@ -428,13 +524,104 @@ class DigiBabel {
     }
   }
 
+  async applyAcquisitionConfig(config) {
+    // Adopt a changed encoding / extended payload setting from acquisition.json.
+    if (!this.dev) return
+    const port = this.getPort()
+    const settings = config?.digibabel ?? {}
+    const encoding = normalizeEncoding(settings.encoding, port)
+    const extendedPayload = !!(settings.extended_payload ?? DEFAULT_EXTENDED_PAYLOAD)
+
+    if (encoding === this.encoding && extendedPayload === this.extendedPayload) return
+    console.log(`DigiBabel port ${port}: RF config changed to ${encoding} encoding, ` +
+                `extended payload ${extendedPayload ? 'enabled' : 'disabled'}`)
+    this.encoding = encoding
+    this.extendedPayload = extendedPayload
+
+    // Not up yet: sendInitMessages() will pick up the new values on its own.
+    if (!this.initialized || !this.sp?.isOpen) return
+    // A command is already in flight (init, or an overlapping change); skip this
+    // round rather than colliding on the single pending-ack slot.
+    if (this.reconfiguring || this.pendingControlAck) {
+      console.log(`DigiBabel port ${port}: deferring RF reconfigure, command in flight`)
+      return
+    }
+
+    this.reconfiguring = true
+    try {
+      // Stop detections while the RF module is reconfigured and reset, then resume.
+      await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE,
+        Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
+      await this.setRfParameters()
+      if (!this.dev || !this.sp?.isOpen) return
+      await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE,
+        Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
+    } catch (err) {
+      if (!this.dev || this.dev.state?.startsWith("err")) return
+      const msg = `DigiBabel RF reconfigure failed: ${err.message}`
+      console.log(msg)
+      this.matron.emit("devState", this.getPort(), "error", msg)
+    } finally {
+      this.reconfiguring = false
+    }
+  }
+
+  async setRfParameters() {
+    // Push the configured encoding and extended payload format, then reset the RF
+    // module so the new parameters take effect.
+    const payload = buildRfParamsPayload(this.encoding, this.extendedPayload)
+    const label = `RF parameters set (${this.encoding} encoding, extended payload ` +
+                  `${this.extendedPayload ? 'enabled' : 'disabled'})`
+
+    // The device acknowledges this command by echoing the request payload verbatim.
+    await this.sendControlFrame(CMD_MSG_CODE, RF_PARAMS_CMD_CODE, CMD_OP_CODE,
+                                payload, payload, label)
+
+    // Reset the RF module, which is what actually latches the new parameters.
+    if (!this.dev || !this.sp || !this.sp.isOpen) return
+
+    // Firmware v0 has no RF module reset command, so those receivers need a power
+    // cycle before new RF parameters take effect.
+    if (this.fwVersion < 1) {
+      console.log(`DigiBabel port ${this.getPort()}: firmware v${this.fwVersion} has no RF ` +
+                  `module reset command; power cycle the receiver for the new RF ` +
+                  `parameters to take effect`)
+      return
+    }
+
+    // Accept either acknowledgement form (see RF_MODULE_RESET_ACK_PL). Anything else
+    // is logged rather than thrown, so an unrecognised but harmless ack doesn't fail
+    // device init after the parameters have already been written.
+    const ack = await this.sendControlFrame(CMD_MSG_CODE, RF_MODULE_RESET_CODE, CMD_OP_CODE,
+                                            Buffer.from([RF_MODULE_RESET_PL]), null,
+                                            'RF module reset')
+    const ackOk = (ack.length === 1 && ack[0] === RF_MODULE_RESET_ACK_PL) || ack.equals(payload)
+    if (!ackOk) {
+      console.log(`DigiBabel port ${this.getPort()}: unexpected RF module reset ack ` +
+                  `${ack.toString('hex')} (expected ` +
+                  `${RF_MODULE_RESET_ACK_PL.toString(16)} or ${payload.toString('hex')})`)
+    }
+    
+    if (this.fwVersion == 1 && ack.equals(payload)) {
+      this.fwVersion = 1.1
+      console.log(`Updating digibabel firmware version to ${this.fwVersion}`)
+      this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
+    }
+
+    // Give the RF module time to come back up before sending further commands.
+    await delay(RF_MODULE_RESET_SETTLE_MS)
+  }
+
   sendInitMessages() {
     // Run startup command sequence and transition device state to running only after all command responses succeed.
     if (!this.sp || !this.sp.isOpen) return
     
     // Send initialization messages in order:
-    // 1) Disable LED blinking
-    // 2) Enable detection forwarding
+    // 1) Disable detection forwarding
+    // 2) Read the current config
+    // 3) Set RF parameters (encoding + extended payload), then reset the RF module
+    // 4) Disable LED blinking
+    // 5) Re-enable detection forwarding
     setTimeout(async () => {
       if (!this.dev || !this.sp || !this.sp.isOpen) return
       try {
@@ -447,6 +634,7 @@ class DigiBabel {
           if (cfgPayload.length === 6) {
             this.logReadConfigPayload(cfgPayload)
             this.fwVersion = 1
+            console.log(`DigiBabel port ${this.getPort()}: READ_CFG returned ${cfgPayload.length} byte(s); treating as firmware v1`)
           } else {
             console.log(`DigiBabel port ${this.getPort()}: READ_CFG returned ${cfgPayload.length} byte(s); treating as firmware v0`)
           }
@@ -455,13 +643,10 @@ class DigiBabel {
         }
         this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
         console.log(`DigiBabel port ${this.getPort()}: firmware version ${this.fwVersion}`)
-        // Enable or disable extended payloads based on the switch.
-        // Note: the device must be power cycled before the extended payload enable/disable command takes effect!
-        if (ENABLE_EXTENDED_PAYLOAD) {
-          await this.sendControlFrame(CMD_MSG_CODE, EXT_PL_CMD_CODE, CMD_OP_CODE, EXT_PL_ON_PL, EXT_PL_ON_ACK_PL, 'Extended payload enable')
-        } else {
-          await this.sendControlFrame(CMD_MSG_CODE, EXT_PL_CMD_CODE, CMD_OP_CODE, EXT_PL_OFF_PL, EXT_PL_OFF_ACK_PL, 'Extended payload disable')
-        }
+        // Apply the configured encoding and extended payload format. This also
+        // resets the RF module, which is what makes the new parameters take effect
+        // (no power cycle needed).
+        await this.setRfParameters()
         // Disable LED blinking to maximize detection rate, as suggested by Lotek.
         await this.sendControlFrame(CMD_MSG_CODE, LED_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([LED_OFF_ACK_PL]), 'LED disable')
         // Re-enable detection forwarding

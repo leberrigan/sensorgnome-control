@@ -4,7 +4,16 @@ var Fs = require("fs")
 var Fsp = require("fs").promises
 
 // fields that can be updated
-const UPDATABLE = [ 'label', 'memo', 'lotek_freq', 'agc', 'burstfinder', 'rtlsdr', 'gnuradio_enabled']
+const UPDATABLE = [ 'label', 'memo', 'lotek_freq', 'agc', 'burstfinder', 'rtlsdr', 'gnuradio_enabled',
+                    'digibabel']
+
+// DigiBabel RF settings. encoding selects the over-the-air sync word / frequency
+// deviation / bit rate set; extended_payload selects the extended payload format.
+// Valid encodings are mirrored from digibabel.js.
+const DIGIBABEL_ENCODING_CTT = 'ctt'
+const DIGIBABEL_ENCODING_LOTEK = 'lotek'
+const DIGIBABEL_ENCODINGS = [DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK]
+const DIGIBABEL_DEFAULTS = { encoding: DIGIBABEL_ENCODING_CTT, extended_payload: true }
 
 // Acquisition settings for receivers and other sensors, including operating plans
 class Acquisition {
@@ -31,6 +40,16 @@ class Acquisition {
                 both_ui: false,
             }
             d.burstfinder = {...bf_def, ...d.burstfinder}
+
+            // insert default DigiBabel RF settings, and drop anything invalid so a
+            // hand-edited file can't push a bogus encoding at the receiver
+            d.digibabel = {...DIGIBABEL_DEFAULTS, ...d.digibabel}
+            if (!DIGIBABEL_ENCODINGS.includes(d.digibabel.encoding)) {
+                console.log(`Acquisition: invalid digibabel.encoding ` +
+                            `'${d.digibabel.encoding}', using '${DIGIBABEL_DEFAULTS.encoding}'`)
+                d.digibabel.encoding = DIGIBABEL_DEFAULTS.encoding
+            }
+            d.digibabel.extended_payload = !!d.digibabel.extended_payload
 
             // log some info
             for (let j in d) this[j] = d[j]
@@ -213,4 +232,5 @@ class Acquisition {
 
 }
 
-module.exports = { Acquisition }
+module.exports = { Acquisition, DIGIBABEL_ENCODINGS, DIGIBABEL_DEFAULTS,
+                   DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK }

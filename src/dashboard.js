@@ -8,6 +8,7 @@ const CP = require('child_process')
 const Fs = require('fs')
 const crypto = require('crypto')
 const TimeSeries = require('./timeseries.js')
+const { DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK, DIGIBABEL_DEFAULTS } = require('./config.js')
 
 
 const top100k = Fs.readFileSync("/opt/sensorgnome/web-portal/top-100k-passwords.txt").toString().split('\n')
@@ -113,6 +114,7 @@ class Dashboard {
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
             'dash_enpi_update',
             'dash_gnuradio_enabled',
+            'dash_digibabel_encoding', 'dash_digibabel_ext_payload',
             'dash_show_pulses', 'dash_cellular_priority', 'dash_burstfinder_burst',
             'dash_burstfinder_filter_file', 'dash_burstfinder_filter_ui',
             'dash_burstfinder_method', 'dash_cell_debug', 'dash_cell_scan',
@@ -302,8 +304,21 @@ class Dashboard {
         const configWidgets = []
 
         if (isDigiBabel) {
-            configWidgets.push({ kind: "Toggle", cols: 2, static: { value: "No payload", enabled: false, show_value: true, off_value: "No payload", on_value: "Payload" } })
-            configWidgets.push({ kind: "Toggle", cols: 2, static: { value: "CTT encoding", enabled: false, show_value: true, off_value: "CTT encoding", on_value: "Lotek encoding" } })
+            // Both settings are station-wide (acquisition.json "digibabel"), so every DigiBabel
+            // panel shows and drives the same value. Changing one re-pushes RF parameters to
+            // all connected DigiBabel receivers.
+            configWidgets.push({
+                kind: "Toggle", cols: 2,
+                static: { enabled: true, show_value: true, off_value: "No payload", on_value: "Payload" },
+                dynamic: { value: 'digibabel/payload_label' },
+                output: 'digibabel_ext_payload',
+            })
+            configWidgets.push({
+                kind: "Toggle", cols: 2,
+                static: { enabled: true, show_value: true, off_value: "CTT encoding", on_value: "Lotek encoding" },
+                dynamic: { value: 'digibabel/encoding_label' },
+                output: 'digibabel_encoding',
+            })
         }
 
         if (showGRH) {
@@ -760,7 +775,7 @@ class Dashboard {
         this.rebuildDevicePanelWidgets()
     }
     handle_digibabelRadioVersion(info) {
-        const v = info.version.replace(/\..*/, '')
+        const v = info.version.replace(/\./, '-')
         FlexDash.set(`devices/${info.port}/type`, 'DigiBabel.v' + v)
     }
     handle_nanobabelIdentified(info) {
@@ -818,6 +833,40 @@ class Dashboard {
         )
         // sync gnuradio toggle state
         FlexDash.set('gnuradio/enabled', config.gnuradio_enabled)
+        // sync the DigiBabel RF settings toggles in the device panels' Config pop-ups
+        this.syncDigiBabelState(config.digibabel)
+    }
+
+    // ===== DigiBabel RF settings
+    // Two station-wide settings stored in acquisition.json as
+    // digibabel = { encoding: 'ctt'|'lotek', extended_payload: bool }.
+    // The device panel toggles carry their label text as their value, so the labels are
+    // what gets published to and read back from FlexDash.
+
+    syncDigiBabelState(cfg) {
+        const digibabel = { ...DIGIBABEL_DEFAULTS, ...cfg }
+        FlexDash.set('digibabel/payload_label', digibabel.extended_payload ? "Payload" : "No payload")
+        FlexDash.set('digibabel/encoding_label',
+            digibabel.encoding === DIGIBABEL_ENCODING_LOTEK ? "Lotek encoding" : "CTT encoding")
+    }
+
+    handle_dash_digibabel_encoding(v) {
+        const lotek = v === "Lotek encoding" || v === DIGIBABEL_ENCODING_LOTEK || v === true
+        this.updateDigiBabelConfig('encoding', lotek ? DIGIBABEL_ENCODING_LOTEK : DIGIBABEL_ENCODING_CTT)
+    }
+
+    handle_dash_digibabel_ext_payload(v) {
+        const on = v === "Payload" || v === true || v === "on" || v === "true"
+        this.updateDigiBabelConfig('extended_payload', on)
+    }
+
+    updateDigiBabelConfig(key, value) {
+        const digibabel = { ...DIGIBABEL_DEFAULTS, ...Acquisition.digibabel, [key]: value }
+        console.log(`Dashboard: setting digibabel.${key} to ${value}`)
+        // Persists to acquisition.json and re-emits "acquisition", which the attached
+        // DigiBabel receivers pick up to re-apply their RF parameters.
+        Acquisition.update({ digibabel })
+        this.syncDigiBabelState(digibabel)
     }
 
     handle_dash_gnuradio_enabled(enabled) {
