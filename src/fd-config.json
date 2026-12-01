@@ -452,7 +452,7 @@
     },
     "w01693": {
       "kind": "Panel",
-      "rows": 4,
+      "rows": 5,
       "cols": 3,
       "static": {
         "title": "Upload to Motus.org",
@@ -465,7 +465,8 @@
           "w01540",
           "w03111",
           "w01883",
-          "w06423"
+          "w06423",
+          "w03457"
         ],
         "solid": false
       },
@@ -3308,6 +3309,25 @@
       },
       "id": "w09470",
       "output": "disable_uploads"
+    },
+    "w03457": {
+      "kind": "Stat",
+      "rows": 1,
+      "cols": 2,
+      "static": {
+        "title": "Failed to upload",
+        "value": "",
+        "popup_info": "Number of files which have failed to upload",
+        "low_color": "grey-lighten-3",
+        "low_threshold": 0,
+        "high_color": "red-darken-3",
+        "high_threshold": 1
+      },
+      "dynamic": {
+        "value": "data_file_summary/failed_to_upload"
+      },
+      "id": "w03457",
+      "output": ""
     }
   },
   "grids": {

@@ -208,6 +208,44 @@ function uploadsDisabled() {
     return typeof Acquisition !== 'undefined' && !!Acquisition?.disable_uploads
 }
 
+// Node/socket error codes that mean "we couldn't talk to the server", not "the server rejected
+// this data". centra rejects with the raw Node error for these, so they arrive with .code set.
+const TRANSIENT_CODES = new Set([
+    'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT',
+    'ESOCKETTIMEDOUT', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH', 'ENETDOWN', 'ENETRESET',
+    'EPIPE', 'EADDRNOTAVAIL', 'EAGAIN', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
+])
+
+// Error texts/status codes that are about the link or the server's mood rather than our payload.
+// 5xx and 429 are the server failing or throttling; a redirect to /login is our session expiring;
+// "Timeout reached"/"Server aborted request" are centra's own transport failures.
+const TRANSIENT_PATTERNS = [
+    /Timeout reached/i,
+    /Server aborted request/i,
+    /socket hang ?up/i,
+    /\bstatus (5\d\d|429)\b/,          // "Upload verify error: status 503"
+    /redirect to .*\/login/i,          // session expired
+    /session expired/i,
+    /not connected to motus/i,
+    /Receiver not registered with a project/i,
+]
+
+// Decide whether an upload failure should count against a file's retry budget.
+// Returns true for failures that say nothing about the file itself -- those must NOT be counted,
+// or a Motus outage or a dead cellular link would burn through every file's budget and flag a
+// whole backlog of perfectly good data. Everything else (4xx, unparseable/HTML responses, errors
+// reported by Motus about the archive, and local failures while building the archive) is treated
+// as "the content is the problem" and does count. Walks the `cause` chain because
+// performFilesUpload() re-wraps errors to prefix the archive filename.
+function isTransientUploadError(e) {
+    for (let err = e, depth = 0; err && depth < 10; err = err.cause, depth++) {
+        if (err.code && TRANSIENT_CODES.has(err.code)) return true
+        const msg = typeof err.message == 'string' ? err.message : String(err)
+        if (TRANSIENT_PATTERNS.some(re => re.test(msg))) return true
+    }
+    return false
+}
+
 class MotusUploader {
     constructor(matron, statefile) {
         this.matron = matron
@@ -343,6 +381,18 @@ class MotusUploader {
         } catch(e) {
             const info = `Upload failed while ${phase} with error: ${e.stack}`
             console.log(info)
+            // Count the failure against the files, but only if we got as far as actually sending
+            // this archive and the failure wasn't a transport/server-side problem. Failures in
+            // the earlier phases (project lookup, auth) are station-level and aren't this
+            // archive's fault, so `phase == "uploading"` is the gate. After
+            // MAX_UPLOAD_ATTEMPTS the files drop out of uploadList() and the queue moves on.
+            if (phase == "uploading" && !isTransientUploadError(e)) {
+                const n = DataFiles.uploadFailed(files.map(f => f[0]))
+                if (n > 0) console.log(`Motus upload: ${n} file(s) flagged as un-uploadable`)
+            } else {
+                console.log(`Motus upload: not counting this failure against the files ` +
+                            `(phase=${phase}, transient=${isTransientUploadError(e)})`)
+            }
             this.matron.emit('motusUploadResult', { status: "FAILED", info })
             if (this.session) this.session = "invalidated" // force token refresh
             throw e
@@ -377,7 +427,11 @@ class MotusUploader {
             console.log(`*** Motus upload ${filename} complete, JobID: ${uploadInfo.jobid}, files:\n${fileList}`)
             return uploadInfo
         } catch(e) {
-            throw new Error(`${filename}: ${e.message}`)
+            // Keep the original around as `cause` (and copy .code up) so isTransientUploadError()
+            // can still tell a socket failure from a rejected archive after this re-wrap.
+            const wrapped = new Error(`${filename}: ${e.message}`, { cause: e })
+            if (e?.code) wrapped.code = e.code
+            throw wrapped
         }
     }
 

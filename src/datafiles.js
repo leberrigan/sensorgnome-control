@@ -25,6 +25,7 @@
 //       start: 1637958427, // unix timestamp when file was started, derived from filename
 //       uploaded: 1637958429, // unix timestamp of last upload to server, null otherwise
 //       downloaded: 1637958429, // unix timestamp of last download via web interface, null otherwise
+//       upload_attempts: 0, // count of non-transient upload failures, see MAX_UPLOAD_ATTEMPTS
 //     }]}
 // The data file is written when something changes, e.g., an new file is started, an
 // upload is performed, etc
@@ -39,6 +40,20 @@ const SAVE_DLY = 900 // milliseconds to delay save in case some more stuff shows
 // file so it stays cheap to parse/retry server-side even for a receiver with heavy tag traffic
 // (where 100k lines can be reached in well under a day).
 const MAX_REPACK_LINES = 100_000
+
+// How many times a file may fail to upload for a non-transient reason before it is flagged and
+// skipped. Only failures that look like the *content* is the problem count against this budget --
+// motus_up.js does not count connection/timeout/5xx/auth failures, since those say nothing about
+// the file and would otherwise flag a whole backlog during an outage. Flagged files stay on disk
+// and are still downloadable via the web UI; they're just no longer offered to the uploader, so
+// one bad file can't wedge the queue in front of everything behind it. The count is per file and
+// persisted in datafiles.json, so it survives restarts.
+const MAX_UPLOAD_ATTEMPTS = 5
+
+// A file is "failed" once it has used up its retry budget and still isn't uploaded.
+function uploadFailedPermanently(f) {
+    return !f.uploaded && (f.upload_attempts || 0) >= MAX_UPLOAD_ATTEMPTS
+}
 
 const Fs = require("fs")
 const FSP = require("fs/promises")
@@ -129,6 +144,7 @@ class DataFiles {
         // summary information used by the dashboard
         this.summary = {
             total_files: 0, total_bytes: 0, pre_2010_files: 0, other_sg_files: 0,
+            failed_to_upload: 0, // files that used up their upload retry budget
         }
     }
 
@@ -289,6 +305,7 @@ class DataFiles {
             this.summary.files_to_download++
             this.summary.bytes_to_download += info.size
         }
+        if (uploadFailedPermanently(info)) this.summary.failed_to_upload++
         if (info.date < '20100101') this.summary.pre_2010_files++
         const id = Machine.machineID.substring(Machine.machineID.indexOf('-')+1)
         if (!info.name?.includes(id)) this.summary.other_sg_files++
@@ -307,6 +324,7 @@ class DataFiles {
             this.summary.files_to_download--
             this.summary.bytes_to_download -= info.size
         }
+        if (uploadFailedPermanently(info)) this.summary.failed_to_upload--
         if (info.date < '20100101') this.summary.pre_2010_files--
         const id = Machine.machineID.substring(Machine.machineID.indexOf('-')+1)
         if (!info.name?.includes(id)) this.summary.other_sg_files--
@@ -317,7 +335,8 @@ class DataFiles {
         // tally files to upload/download
         this.summary = {
             ...this.summary,
-            files_to_upload: 0, files_to_download: 0, bytes_to_upload: 0, bytes_to_download: 0
+            files_to_upload: 0, files_to_download: 0, bytes_to_upload: 0, bytes_to_download: 0,
+            failed_to_upload: 0,
         }
         this.files.forEach(f => {
             if (!f.uploaded) {
@@ -328,6 +347,7 @@ class DataFiles {
                 this.summary.files_to_download++
                 this.summary.bytes_to_download += f.size
             }
+            if (uploadFailedPermanently(f)) this.summary.failed_to_upload++
         })
         // determine last upload/download dates
         let last_download = this.files.reduce(
@@ -424,6 +444,10 @@ class DataFiles {
             dir: first.dir, date: first.date, start: first.start, name: outName,
             type: first.type, bootCount: first.bootCount, size: finalSize,
             uploaded: null, downloaded: null,
+            // Carry the worst retry count in the run forward, so repacking can't silently hand
+            // a file that keeps failing a fresh budget every day and loop forever. (repack()
+            // keeps flagged files out of runs entirely, so this can only be 1..MAX-1 here.)
+            upload_attempts: chunk.reduce((n, c) => Math.max(n, c.f.upload_attempts || 0), 0),
         }
         this.files.push(merged)
         this.addStats(merged, false)
@@ -438,6 +462,9 @@ class DataFiles {
     // that candidate set, only *contiguous* runs (per the full on-disk chronological order for
     // that type+bootCount) are merged: a non-candidate file (already uploaded/downloaded) breaks
     // the run, since files on either side of it must not be combined across that gap.
+    // A file that has used up its upload retry budget is also treated as a run-breaker: merging
+    // it into its neighbours would drag otherwise-good data into a file the uploader has given
+    // up on, and it's likely the bad content that caused the failures in the first place.
     async repack() {
         const byGroup = new Map()
         for (const f of this.files) {
@@ -449,7 +476,7 @@ class DataFiles {
             group.sort((a, b) => a.start - b.start)
             let run = []
             for (const f of group) {
-                if (!f.downloaded && !f.uploaded) {
+                if (!f.downloaded && !f.uploaded && !uploadFailedPermanently(f)) {
                     run.push(f)
                 } else {
                     if (run.length > 1) await this.mergeRun(run)
@@ -497,11 +524,14 @@ class DataFiles {
     // Grouping by date still lets the archive SHA1 deduplication do something if the data_files
     // database is lost, and grouping by bootCount keeps files from different boots (e.g. a reboot
     // mid-day) out of the same archive. Empty files carry no data and are excluded.
-    // Note: this selection is deterministic, so a group that fails fatally will be retried on
-    // every upload run and block the groups behind it -- that's the deliberate cost of never
-    // uploading out of order (the old random pick skipped past such a group by luck).
+    // Note: this selection is deterministic, so a group that keeps failing would retry first on
+    // every run and block the groups behind it -- that's the cost of never uploading out of
+    // order (the old random pick skipped past such a group by luck). Files that have used up
+    // their retry budget are therefore excluded here, which is what lets the queue move on past
+    // a file the server will never accept. See MAX_UPLOAD_ATTEMPTS and uploadFailed().
     uploadList() {
-        const uploadable = this.files.filter(f => !f.uploaded && f.size > 0)
+        const uploadable = this.files.filter(
+            f => !f.uploaded && f.size > 0 && !uploadFailedPermanently(f))
         if (uploadable.length == 0) return []
         const groupOf = f => `${f.date}|${f.bootCount}`
         // earliest start timestamp seen in each group, to order the groups chronologically
@@ -522,6 +552,34 @@ class DataFiles {
         return {date, files}
     }
     
+    // Record a non-transient upload failure against the files that were in the archive.
+    // Called by motus_up.js only when the failure looks like the content is at fault (not a
+    // connection/timeout/5xx/auth problem -- those say nothing about the file). Each file keeps
+    // its own count; once a file reaches MAX_UPLOAD_ATTEMPTS it is flagged, which drops it out of
+    // uploadList() so the groups behind it can go out. `files` is a list of "dir/name" paths.
+    // Returns the number of files that just became flagged, for logging.
+    uploadFailed(files) {
+        if (!files?.length) return 0
+        if (typeof files[0] != 'string') throw new Error("file list must be strings")
+        let newly_flagged = 0
+        for (const path of files) {
+            const f = this.files.find(x => x.dir + '/' + x.name == path)
+            if (!f) { console.log("uploadFailed: cannot mark file, not found", path); continue }
+            if (f.uploaded) continue // raced with a successful upload; nothing to count
+            const was_flagged = uploadFailedPermanently(f)
+            f.upload_attempts = (f.upload_attempts || 0) + 1
+            if (!was_flagged && uploadFailedPermanently(f)) {
+                newly_flagged++
+                console.log(`DataFiles: giving up on ${path} after ${f.upload_attempts} ` +
+                            `failed upload attempts`)
+            }
+        }
+        this.saveSoon() // persist the counts so they survive a restart
+        this.updateStats()
+        this.matron.emit("data_file_summary", this.summary)
+        return newly_flagged
+    }
+
     // update the upload or download info of all the files listed
     updateUpDownDate(which, files, info) {
         // sanity check on dates (unix timestamps), too easy to mess up...
@@ -550,4 +608,4 @@ class DataFiles {
 
 }
 
-module.exports = { DataFiles, FileInfo, MAX_REPACK_LINES }
+module.exports = { DataFiles, FileInfo, MAX_REPACK_LINES, MAX_UPLOAD_ATTEMPTS }
