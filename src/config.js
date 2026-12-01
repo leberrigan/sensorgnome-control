@@ -5,7 +5,7 @@ var Fsp = require("fs").promises
 
 // fields that can be updated
 const UPDATABLE = [ 'label', 'memo', 'lotek_freq', 'agc', 'burstfinder', 'rtlsdr', 'gnuradio_enabled',
-                    'digibabel']
+                    'digibabel', 'disable_uploads']
 
 // DigiBabel RF settings. encoding selects the over-the-air sync word / frequency
 // deviation / bit rate set; extended_payload selects the extended payload format.
@@ -14,6 +14,34 @@ const DIGIBABEL_ENCODING_CTT = 'ctt'
 const DIGIBABEL_ENCODING_LOTEK = 'lotek'
 const DIGIBABEL_ENCODINGS = [DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK]
 const DIGIBABEL_DEFAULTS = { encoding: DIGIBABEL_ENCODING_CTT, extended_payload: true }
+
+// Each DigiBabel receiver is configured independently, keyed by its USB port number
+// (the same key used for per-port plans and gain settings). acquisition.json holds
+//   digibabel: { encoding, extended_payload, ports: { "<port>": { encoding, ... } } }
+// where the top-level pair is the station-wide default used by any port without an
+// entry in `ports`. The old station-wide-only file (no `ports` key) therefore keeps
+// working unchanged, and a port reverts to the default when its entry is removed.
+
+// Coerce one settings object, filling anything missing or invalid from `fallback`.
+function normalizeDigibabelSettings(src, fallback = DIGIBABEL_DEFAULTS, where = '') {
+    const out = { ...DIGIBABEL_DEFAULTS, ...fallback }
+    if (src && typeof src === 'object') {
+        if ('encoding' in src) {
+            if (DIGIBABEL_ENCODINGS.includes(src.encoding)) out.encoding = src.encoding
+            else console.log(`Acquisition: invalid digibabel${where}.encoding ` +
+                             `'${src.encoding}', using '${out.encoding}'`)
+        }
+        if ('extended_payload' in src) out.extended_payload = !!src.extended_payload
+    }
+    return out
+}
+
+// Resolve the settings for one port out of an emitted/stored `digibabel` object.
+// Exported so digibabel.js can resolve its own port from the "acquisition" event.
+function digibabelSettingsFor(digibabel, port) {
+    const base = normalizeDigibabelSettings(digibabel)
+    return normalizeDigibabelSettings(digibabel?.ports?.[String(port)], base, `.ports.${port}`)
+}
 
 // Acquisition settings for receivers and other sensors, including operating plans
 class Acquisition {
@@ -32,6 +60,10 @@ class Acquisition {
             d.agc = !!d.agc
             // ensure gnuradio_enabled is defined, default off
             if (d.gnuradio_enabled === undefined) d.gnuradio_enabled = false
+            // ensure the upload kill-switch is defined, default off (i.e. uploads enabled).
+            // Coerced to a bool so a hand-edited file can't leave a string here that the
+            // dashboard toggle and motus_up would then read as truthy.
+            d.disable_uploads = !!d.disable_uploads
             // insert default burstfinder output settings
             const bf_def = {
                 filter_file: false,
@@ -42,14 +74,20 @@ class Acquisition {
             d.burstfinder = {...bf_def, ...d.burstfinder}
 
             // insert default DigiBabel RF settings, and drop anything invalid so a
-            // hand-edited file can't push a bogus encoding at the receiver
-            d.digibabel = {...DIGIBABEL_DEFAULTS, ...d.digibabel}
-            if (!DIGIBABEL_ENCODINGS.includes(d.digibabel.encoding)) {
-                console.log(`Acquisition: invalid digibabel.encoding ` +
-                            `'${d.digibabel.encoding}', using '${DIGIBABEL_DEFAULTS.encoding}'`)
-                d.digibabel.encoding = DIGIBABEL_DEFAULTS.encoding
+            // hand-edited file can't push a bogus encoding at the receiver. The
+            // per-port overrides in `ports` are validated against the station default.
+            const dbBase = normalizeDigibabelSettings(d.digibabel)
+            const dbPorts = {}
+            for (const [port, cfg] of Object.entries(d.digibabel?.ports ?? {})) {
+                if (!/^\d+$/.test(String(port))) {
+                    console.log(`Acquisition: ignoring digibabel.ports entry '${port}' ` +
+                                `(not a port number)`)
+                    continue
+                }
+                dbPorts[String(port)] =
+                    normalizeDigibabelSettings(cfg, dbBase, `.ports.${port}`)
             }
-            d.digibabel.extended_payload = !!d.digibabel.extended_payload
+            d.digibabel = { ...dbBase, ports: dbPorts }
 
             // log some info
             for (let j in d) this[j] = d[j]
@@ -135,6 +173,45 @@ class Acquisition {
         this.plans = this.plans.filter(p => !/^\d+$/.test(p.key.port))
         if (this.plans.length !== before) { this._saveToFile(); return true }
         return false
+    }
+
+    // ===== DigiBabel RF settings, per receiver
+
+    // Resolved settings for one DigiBabel port: its own override if it has one,
+    // otherwise the station-wide default. Never returns the `ports` sub-object.
+    digibabelFor(port) {
+        return digibabelSettingsFor(this.digibabel, port)
+    }
+
+    // Apply changes to ONE DigiBabel port, leaving every other port alone, then
+    // persist and re-emit "acquisition" so that port's receiver re-applies its RF
+    // parameters. changes: { encoding?, extended_payload? }
+    setDigibabelPort(port, changes) {
+        const portStr = String(port)
+        const current = this.digibabelFor(portStr)
+        const wanted = normalizeDigibabelSettings({ ...current, ...changes }, current,
+                                                  `.ports.${portStr}`)
+        if (wanted.encoding === current.encoding &&
+            wanted.extended_payload === current.extended_payload &&
+            this.digibabel?.ports?.[portStr]) return false
+        if (!this.digibabel) this.digibabel = { ...DIGIBABEL_DEFAULTS }
+        if (!this.digibabel.ports) this.digibabel.ports = {}
+        this.digibabel.ports[portStr] = wanted
+        console.log(`Acquisition: digibabel port ${portStr} -> ${wanted.encoding} encoding, ` +
+                    `extended payload ${wanted.extended_payload ? 'enabled' : 'disabled'}`)
+        this._saveToFile()
+        this.emitAll()
+        return true
+    }
+
+    // Drop a port's override so it follows the station-wide default again.
+    resetDigibabelPort(port) {
+        const portStr = String(port)
+        if (!this.digibabel?.ports?.[portStr]) return false
+        delete this.digibabel.ports[portStr]
+        this._saveToFile()
+        this.emitAll()
+        return true
     }
 
     // update the radio frequencies to a given lotek freq
@@ -233,4 +310,5 @@ class Acquisition {
 }
 
 module.exports = { Acquisition, DIGIBABEL_ENCODINGS, DIGIBABEL_DEFAULTS,
-                   DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK }
+                   DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK,
+                   normalizeDigibabelSettings, digibabelSettingsFor }

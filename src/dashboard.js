@@ -8,7 +8,7 @@ const CP = require('child_process')
 const Fs = require('fs')
 const crypto = require('crypto')
 const TimeSeries = require('./timeseries.js')
-const { DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK, DIGIBABEL_DEFAULTS } = require('./config.js')
+const { DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK } = require('./config.js')
 
 
 const top100k = Fs.readFileSync("/opt/sensorgnome/web-portal/top-100k-passwords.txt").toString().split('\n')
@@ -46,17 +46,51 @@ function signalColor(dbm, min, max) {
 }
 
 // Port colour matching usb-port-map.vue's portFill logic.
-function devPortColor(type, freq) {
+const COLOR_FSK_UHF = '#7C3AED'  // 434 MHz FSK (CTT-encoding receivers)
+const COLOR_PPM_VHF = '#0D9488'  // 150-200 MHz Lotek PPM
+const COLOR_OTHER   = '#6B7280'
+// A DigiBabel switched to the Lotek encoding sits on the same 434 MHz as a
+// CTT-encoding one, so give it its own colour to tell the two apart at a glance.
+const COLOR_DIGIBABEL_LOTEK = '#3A3DED'
+
+// Colour for a device's port number. `encoding` is only consulted for DigiBabel,
+// whose colour follows its configured encoding rather than its (fixed) frequency.
+function devPortColor(type, freq, encoding) {
+    const t = (type || '').toLowerCase()
+    if (t.startsWith('digibabel') && encoding === DIGIBABEL_ENCODING_LOTEK)
+        return COLOR_DIGIBABEL_LOTEK
     const f = parseFloat(freq)
     if (!isNaN(f) && f > 0) {
-        if (f > 430 && f < 436) return '#7C3AED'  // FSK UHF
-        if (f > 140 && f < 200) return '#0D9488'  // PPM VHF
-        return '#6B7280'
+        if (f > 430 && f < 436) return COLOR_FSK_UHF
+        if (f > 140 && f < 200) return COLOR_PPM_VHF
+        return COLOR_OTHER
     }
+    if (t.startsWith('rtlsdr') || t.startsWith('airspy') || t === 'funcubeproplus') return COLOR_FSK_UHF
+    if (t === 'funcubepro' || t === 'usbaudio') return COLOR_PPM_VHF
+    return COLOR_OTHER
+}
+
+// Over-the-air mode (modulation @ bit rate) shown in each device panel.
+const MODE_FSK_25  = "FSK@25kb/s"
+const MODE_FSK_100 = "FSK@100kb/s"
+const MODE_PPM     = "PPM@410b/s"
+
+// Labels for the DigiBabel bit-rate toggle. The toggle selects the encoding, but is
+// labelled by the bit rate that encoding uses: ctt = 25 kb/s, lotek = 100 kb/s.
+const DIGIBABEL_BITRATE_CTT   = "25 kb/s"
+const DIGIBABEL_BITRATE_LOTEK = "100 kb/s"
+// Labels for the DigiBabel extended-payload toggle (the published value IS the label).
+const DIGIBABEL_PAYLOAD_ON  = "Payload"
+const DIGIBABEL_PAYLOAD_OFF = "No payload"
+
+// Mode label for a device. DigiBabel varies with its encoding; CTT/Cornell receivers
+// are always 25 kb/s FSK; everything else is a Lotek PPM receiver.
+function devModeLabel(type, encoding) {
     const t = (type || '').toLowerCase()
-    if (t.startsWith('rtlsdr') || t.startsWith('airspy') || t === 'funcubeproplus') return '#7C3AED'
-    if (t === 'funcubepro' || t === 'usbaudio') return '#0D9488'
-    return '#6B7280'
+    if (t.startsWith('digibabel'))
+        return encoding === DIGIBABEL_ENCODING_LOTEK ? MODE_FSK_100 : MODE_FSK_25
+    if (t === 'ctt/cornellrcvr' || t.startsWith('cttv')) return MODE_FSK_25
+    return MODE_PPM
 }
 
 // Read a named devParam's configured value from the matching acquisition plan.
@@ -109,12 +143,12 @@ class Dashboard {
             'dash_upload_tagdb', 'dash_df_enable', 'dash_df_tags', 'dash_software_reboot',
             'dash_software_enable', 'dash_software_check', 'dash_software_upgrade',
             'dash_allow_shutdown', 'dash_software_shutdown', 'dash_software_restart',
+            'dash_disable_uploads',
             'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
             'dash_enpi_update',
             'dash_gnuradio_enabled',
-            'dash_digibabel_encoding', 'dash_digibabel_ext_payload',
             'dash_show_pulses', 'dash_cellular_priority', 'dash_burstfinder_burst',
             'dash_burstfinder_filter_file', 'dash_burstfinder_filter_ui',
             'dash_burstfinder_method', 'dash_cell_debug', 'dash_cell_scan',
@@ -241,7 +275,7 @@ class Dashboard {
 
     // Build the widget config array for a single device port used by DynamicPanel.
     // Row 1 (cols 1+1+2+2=6): port | port_path | type | status
-    // Row 2 (cols vary):       freq[2] | Config button[4]  (radio types only)
+    // Row 2 (cols 2+2+2=6):    freq[2] | mode[2] | Config button[2]  (radio types only)
     // The Config button pops up the GRH/attn/payload-encoding toggles and dropdowns that
     // used to sit directly in row 2 (see configWidgets below).
     // Widget layout is device-type-specific; cols values map to the 6-column internal grid.
@@ -290,7 +324,7 @@ class Dashboard {
         })
 
 
-        // Row 2: spacer[1] freq[1] config button[4]
+        // Row 2: freq[2] mode[2] config button[2]
         if (showFreq) {
             innerWidgets.push({
                 kind: "Label", cols: 2,
@@ -299,25 +333,35 @@ class Dashboard {
             })
         }
 
+        // Over-the-air mode (modulation @ bit rate). Fixed for CTT and Lotek PPM
+        // receivers; for DigiBabel it tracks this port's own encoding setting.
+        innerWidgets.push({
+            kind: "Label", cols: 2,
+            static: {},
+            dynamic: { label: `devices/${port}/mode` },
+        })
+
         // Config controls (toggles/dropdowns) are collected here and shown in a "Config"
         // pop-up button rather than laid out directly in the device panel.
         const configWidgets = []
 
         if (isDigiBabel) {
-            // Both settings are station-wide (acquisition.json "digibabel"), so every DigiBabel
-            // panel shows and drives the same value. Changing one re-pushes RF parameters to
-            // all connected DigiBabel receivers.
+            // Each DigiBabel is configured independently: these toggles read and write
+            // this port's own entry in acquisition.json (digibabel.ports.<port>), and a
+            // change re-pushes RF parameters to this receiver only.
             configWidgets.push({
                 kind: "Toggle", cols: 2,
-                static: { enabled: true, show_value: true, off_value: "No payload", on_value: "Payload" },
-                dynamic: { value: 'digibabel/payload_label' },
-                output: 'digibabel_ext_payload',
+                static: { enabled: true, show_value: true,
+                          off_value: DIGIBABEL_PAYLOAD_OFF, on_value: DIGIBABEL_PAYLOAD_ON },
+                dynamic: { value: `devices/${port}/digibabel_payload` },
+                output: `digibabel_payload/${port}`,
             })
             configWidgets.push({
                 kind: "Toggle", cols: 2,
-                static: { enabled: true, show_value: true, off_value: "CTT encoding", on_value: "Lotek encoding" },
-                dynamic: { value: 'digibabel/encoding_label' },
-                output: 'digibabel_encoding',
+                static: { enabled: true, show_value: true,
+                          off_value: DIGIBABEL_BITRATE_CTT, on_value: DIGIBABEL_BITRATE_LOTEK },
+                dynamic: { value: `devices/${port}/digibabel_bitrate` },
+                output: `digibabel_bitrate/${port}`,
             })
         }
 
@@ -367,7 +411,7 @@ class Dashboard {
 
         if (configWidgets.length) {
             innerWidgets.push({
-                kind: "PopupButton", cols: 4,
+                kind: "PopupButton", cols: 2,
                 static: { title: "Config", icon: "cog", color: "grey-darken-1", widgets: configWidgets },
             })
         }
@@ -716,7 +760,14 @@ class Dashboard {
             }
             FlexDash.set(`devices/${port}/attn`, initialAttn)
         }
-        FlexDash.set(`devices/${port}/color`, devPortColor(info.attr?.type, devFreq))
+        if (tDA.startsWith('digibabel')) {
+            // A DigiBabel's colour, mode label and config toggles all come from this
+            // port's own entry in acquisition.json, so let syncDigiBabelPort set them.
+            this.syncDigiBabelPort(port)
+        } else {
+            FlexDash.set(`devices/${port}/color`, devPortColor(info.attr?.type, devFreq))
+            FlexDash.set(`devices/${port}/mode`, devModeLabel(info.attr?.type))
+        }
 
         // Gain available for all devices except funcubePro in GRH mode
         const typeLowDA = (info.attr?.type || '').toLowerCase()
@@ -737,12 +788,17 @@ class Dashboard {
                 grh:   (v) => this.handle_dev_grh(port, v),
                 attn:  (v) => this.handle_dev_attn(port, v),
                 reset: ()  => this.handle_device_reset(port),
+                // DigiBabel RF settings are per receiver, so these are per-port too
+                dbRate:    (v) => this.handle_dash_digibabel_bitrate(port, v),
+                dbPayload: (v) => this.handle_dash_digibabel_payload(port, v),
             }
             this._devHandlers[port] = h
             this.matron.on(`dash_dev_freq/${port}`, h.freq)
             this.matron.on(`dash_dev_grh/${port}`, h.grh)
             this.matron.on(`dash_dev_attn/${port}`, h.attn)
             this.matron.on(`dash_device_reset/${port}`, h.reset)
+            this.matron.on(`dash_digibabel_bitrate/${port}`, h.dbRate)
+            this.matron.on(`dash_digibabel_payload/${port}`, h.dbPayload)
         }
         this.rebuildDevicePanelWidgets()
     }
@@ -770,19 +826,26 @@ class Dashboard {
             this.matron.off(`dash_dev_grh/${port}`, this._devHandlers[port].grh)
             this.matron.off(`dash_dev_attn/${port}`, this._devHandlers[port].attn)
             this.matron.off(`dash_device_reset/${port}`, this._devHandlers[port].reset)
+            this.matron.off(`dash_digibabel_bitrate/${port}`, this._devHandlers[port].dbRate)
+            this.matron.off(`dash_digibabel_payload/${port}`, this._devHandlers[port].dbPayload)
             delete this._devHandlers[port]
         }
         this.rebuildDevicePanelWidgets()
     }
     handle_digibabelRadioVersion(info) {
-        const v = info.version.replace(/\./, '-')
-        FlexDash.set(`devices/${info.port}/type`, 'DigiBabel.v' + v)
+        // Main version number
+        const v = Math.floor(info.version) 
+        // Lotek uses letters for sub-versions, so my hack is to just switch decimals .1-.26 to letters
+        const l = info.version > v ? String.fromCharCode(96 + (+info.version.toString().split(".")[1])) : ""
+        FlexDash.set(`devices/${info.port}/type`, 'DigiBabel-' + v + l)
     }
     handle_nanobabelIdentified(info) {
         const port = info.port
         FlexDash.set(`devices/${port}/type`, 'NanoBabel')
         FlexDash.set(`devices/${port}/frequency`, "166.380 MHz")
         FlexDash.set(`devices/${port}/color`, devPortColor('NanoBabel', 166.380))
+        // Probed out of DigiBabel, so the FSK mode label set at devAdded must go
+        FlexDash.set(`devices/${port}/mode`, devModeLabel('NanoBabel'))
         // attr.radio is now "NanoBabel" — refresh the radio counter
         FlexDash.set(`radios`, this.updateNumRadios())
         // devAdded ran tsAddDevice before the probe completed, so it created a CTT-style
@@ -833,40 +896,61 @@ class Dashboard {
         )
         // sync gnuradio toggle state
         FlexDash.set('gnuradio/enabled', config.gnuradio_enabled)
+        // sync the "Disable uploads" toggle in the DANGER ZONE panel. The Toggle widget never
+        // moves itself when clicked -- it only follows its value input -- so this publish is
+        // what actually positions the switch, both at startup and after every change.
+        FlexDash.set('software/disable_uploads', !!config.disable_uploads)
         // sync the DigiBabel RF settings toggles in the device panels' Config pop-ups
-        this.syncDigiBabelState(config.digibabel)
+        this.syncDigiBabelAll()
     }
 
-    // ===== DigiBabel RF settings
-    // Two station-wide settings stored in acquisition.json as
-    // digibabel = { encoding: 'ctt'|'lotek', extended_payload: bool }.
-    // The device panel toggles carry their label text as their value, so the labels are
-    // what gets published to and read back from FlexDash.
+    // ===== DigiBabel RF settings, per receiver
+    // Each DigiBabel port has its own { encoding, extended_payload } in acquisition.json
+    // under digibabel.ports.<port>, falling back to the station-wide default at the top
+    // level. The device panel toggles carry their label text as their value, so the
+    // labels are what gets published to and read back from FlexDash.
 
-    syncDigiBabelState(cfg) {
-        const digibabel = { ...DIGIBABEL_DEFAULTS, ...cfg }
-        FlexDash.set('digibabel/payload_label', digibabel.extended_payload ? "Payload" : "No payload")
-        FlexDash.set('digibabel/encoding_label',
-            digibabel.encoding === DIGIBABEL_ENCODING_LOTEK ? "Lotek encoding" : "CTT encoding")
+    // Publish one port's toggle labels, mode label and port colour from its own config.
+    syncDigiBabelPort(port) {
+        const cfg = Acquisition.digibabelFor(port)
+        const type = HubMan.devs[port]?.attr?.type || 'DigiBabel'
+        FlexDash.set(`devices/${port}/digibabel_payload`,
+            cfg.extended_payload ? DIGIBABEL_PAYLOAD_ON : DIGIBABEL_PAYLOAD_OFF)
+        FlexDash.set(`devices/${port}/digibabel_bitrate`,
+            cfg.encoding === DIGIBABEL_ENCODING_LOTEK ? DIGIBABEL_BITRATE_LOTEK
+                                                      : DIGIBABEL_BITRATE_CTT)
+        FlexDash.set(`devices/${port}/mode`, devModeLabel(type, cfg.encoding))
+        // DigiBabel is fixed at 434 MHz, so only the encoding moves the colour
+        FlexDash.set(`devices/${port}/color`, devPortColor(type, 434, cfg.encoding))
     }
 
-    handle_dash_digibabel_encoding(v) {
-        const lotek = v === "Lotek encoding" || v === DIGIBABEL_ENCODING_LOTEK || v === true
-        this.updateDigiBabelConfig('encoding', lotek ? DIGIBABEL_ENCODING_LOTEK : DIGIBABEL_ENCODING_CTT)
+    // Refresh every attached DigiBabel; one of them may have changed, or the
+    // station-wide default that the others inherit may have.
+    syncDigiBabelAll() {
+        for (const [port, dev] of Object.entries(HubMan.devs)) {
+            if ((dev?.attr?.type || '').toLowerCase().startsWith('digibabel'))
+                this.syncDigiBabelPort(port)
+        }
     }
 
-    handle_dash_digibabel_ext_payload(v) {
-        const on = v === "Payload" || v === true || v === "on" || v === "true"
-        this.updateDigiBabelConfig('extended_payload', on)
+    handle_dash_digibabel_bitrate(port, v) {
+        const lotek = v === DIGIBABEL_BITRATE_LOTEK || v === DIGIBABEL_ENCODING_LOTEK || v === true
+        this.updateDigiBabelConfig(port, 'encoding',
+            lotek ? DIGIBABEL_ENCODING_LOTEK : DIGIBABEL_ENCODING_CTT)
     }
 
-    updateDigiBabelConfig(key, value) {
-        const digibabel = { ...DIGIBABEL_DEFAULTS, ...Acquisition.digibabel, [key]: value }
-        console.log(`Dashboard: setting digibabel.${key} to ${value}`)
-        // Persists to acquisition.json and re-emits "acquisition", which the attached
-        // DigiBabel receivers pick up to re-apply their RF parameters.
-        Acquisition.update({ digibabel })
-        this.syncDigiBabelState(digibabel)
+    handle_dash_digibabel_payload(port, v) {
+        const on = v === DIGIBABEL_PAYLOAD_ON || v === true || v === "on" || v === "true"
+        this.updateDigiBabelConfig(port, 'extended_payload', on)
+    }
+
+    updateDigiBabelConfig(port, key, value) {
+        console.log(`Dashboard: setting digibabel port ${port} ${key} to ${value}`)
+        // Persists to acquisition.json and re-emits "acquisition"; only the DigiBabel on
+        // this port sees a change for itself and re-applies its RF parameters.
+        Acquisition.setDigibabelPort(port, { [key]: value })
+        // Re-publish even if nothing changed, so the toggle snaps back to the real state
+        this.syncDigiBabelPort(port)
     }
 
     handle_dash_gnuradio_enabled(enabled) {
@@ -1901,6 +1985,22 @@ class Dashboard {
         FlexDash.set('software/enable', value)
         if (!value) FlexDash.set('software/enable_upgrade', false)
     }
+    // Kill-switch for uploads to motus.org. Persisted in acquisition.json so it survives a
+    // reboot: someone who turns uploads off (e.g. a receiver on a metered link, or data being
+    // held back pending a fix) should not have them silently resume on the next restart.
+    // motus_up.js reads Acquisition.disable_uploads and skips uploading while it's set; files
+    // keep accumulating on disk and go out once it's turned back off.
+    handle_dash_disable_uploads(value) {
+        const disable = !!value
+        Acquisition.update({ disable_uploads: disable })
+        // Re-publish unconditionally, even when Acquisition.update() saw no change, so the
+        // switch snaps back to the real state instead of sitting where the click left it.
+        FlexDash.set('software/disable_uploads', disable)
+        // Re-enabling: kick an upload right away rather than waiting for the next datafile
+        // rotation (up to an hour) to drain whatever piled up while uploads were off.
+        if (!disable) MotusUp.uploadSoon(true)
+    }
+
     // toggle to enable/disable all the software update functionality
     handle_dash_allow_shutdown(value) {
         FlexDash.set('software/enable_shutdown', value)

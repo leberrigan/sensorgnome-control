@@ -20,7 +20,7 @@ const crypto = require('crypto')
 const { Buffer } = require('buffer')
 const fs = require('fs')
 
-// Globals: DataFiles, Machine
+// Globals: DataFiles, Machine, Acquisition
 
 const SERVER = 'https://motus.org'
 const URL_TEST = '/data'
@@ -200,6 +200,14 @@ async function getToken(project) {
 
 //===== Uploader class
 
+// Whether the user has turned uploads off via the dashboard. Read from the Acquisition global
+// on each call (rather than cached) so a change takes effect immediately -- Acquisition.update()
+// mutates the live object. Guarded with typeof/?. because motus_up is loaded by tests and tools
+// that don't set up the global.
+function uploadsDisabled() {
+    return typeof Acquisition !== 'undefined' && !!Acquisition?.disable_uploads
+}
+
 class MotusUploader {
     constructor(matron, statefile) {
         this.matron = matron
@@ -235,6 +243,10 @@ class MotusUploader {
     // explicit retry timer. (Perhaps we should have one in case of a temporary 500 error?)
     uploadSoon(force=false) {
         if (this.timer) return // already scheduled/running (ignore race condition)
+        if (uploadsDisabled()) { // "Disable uploads" toggle in the dashboard's DANGER ZONE
+            console.log("Motus upload: uploads are disabled, not scheduling")
+            return
+        }
         this.timer = setTimeout(() => {
             this.doUploadAll()
             .then(() => { this.timer = null }) // next upload will be triggered by a datafile event
@@ -273,6 +285,13 @@ class MotusUploader {
 
     // perform an upload to motus.org, returns true if there's more to do, false if done.
     async doUpload() {
+        // Re-checked on every iteration of doUploadAll()'s loop, not just when the upload was
+        // scheduled, so flipping the toggle off stops an in-progress run after the current
+        // archive instead of letting a long backlog keep going.
+        if (uploadsDisabled()) {
+            console.log("Motus upload: uploads are disabled, skipping")
+            return false
+        }
         let {date, files} = DataFiles.uploadList()
         // files is [path, size, unix_timestamp]
         if (!files) {

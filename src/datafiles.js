@@ -487,22 +487,38 @@ class DataFiles {
 
     // uploadList returns a set of files that are candidates for uploading
     // It returns an array of files, each one being [fname, size, file_start_timestamp]
-    // It first groups files by date+bootCount, then picks a group at random, and then returns
-    // all the files in that group.
-    // This is done for a couple of reasons, but may not be 'optimal': the random selection
-    // avoids always retrying the same upload that may cause some fatal failure, the grouping by
-    // date allows the archive SHA1 deduplication to do something if the data_files database
-    // is lost. Grouping by bootCount too keeps files from different boots (e.g. a reboot mid-day)
-    // out of the same archive. Empty files carry no data and are excluded.
+    // It groups files by date+bootCount and then returns all the files in the *chronologically
+    // earliest* group, sorted oldest-first. Uploading in order is required by the Motus-side
+    // processing server: when an archive arrives carrying data that predates data already
+    // processed for the same boot number, the server reprocesses everything after it within that
+    // boot. Boots often last weeks or months, so out-of-order uploads make it reprocess the same
+    // data over and over. Groups are ordered by the earliest start timestamp they contain, which
+    // orders by date and bootCount at once (boots are sequential in time).
+    // Grouping by date still lets the archive SHA1 deduplication do something if the data_files
+    // database is lost, and grouping by bootCount keeps files from different boots (e.g. a reboot
+    // mid-day) out of the same archive. Empty files carry no data and are excluded.
+    // Note: this selection is deterministic, so a group that fails fatally will be retried on
+    // every upload run and block the groups behind it -- that's the deliberate cost of never
+    // uploading out of order (the old random pick skipped past such a group by luck).
     uploadList() {
         const uploadable = this.files.filter(f => !f.uploaded && f.size > 0)
+        if (uploadable.length == 0) return []
         const groupOf = f => `${f.date}|${f.bootCount}`
-        const groups = uploadable.map(groupOf).filter((v, i, a) => a.indexOf(v) === i)
-        if (groups.length == 0) return []
-        const group = groups[Math.floor(Math.random() * groups.length)]
-        const files = uploadable.filter(f => groupOf(f) == group).map(f => [f.dir + '/' + f.name, f.size, f.start])
+        // earliest start timestamp seen in each group, to order the groups chronologically
+        const firstStart = new Map()
+        for (const f of uploadable) {
+            const k = groupOf(f)
+            if (!firstStart.has(k) || f.start < firstStart.get(k)) firstStart.set(k, f.start)
+        }
+        let group = null
+        for (const [k, start] of firstStart) {
+            if (group === null || start < firstStart.get(group)) group = k
+        }
+        const files = uploadable.filter(f => groupOf(f) == group)
+            .sort((a, b) => a.start - b.start)
+            .map(f => [f.dir + '/' + f.name, f.size, f.start])
         const [date, bootCount] = group.split('|')
-        console.log(`UploadList: ${files.length} files for ${date} boot ${bootCount}`)
+        console.log(`UploadList: ${files.length} files for ${date} boot ${bootCount} (oldest first)`)
         return {date, files}
     }
     

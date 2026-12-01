@@ -1339,7 +1339,8 @@
           "w01649",
           "w05346",
           "w04824",
-          "w02046"
+          "w02046",
+          "w09470"
         ],
         "solid": true
       },
@@ -3292,6 +3293,21 @@
         "span_gaps": "power/graphs/labels"
       },
       "id": "w00992"
+    },
+    "w09470": {
+      "kind": "Toggle",
+      "rows": 1,
+      "cols": 3,
+      "static": {
+        "title": "Disable uploads",
+        "show_value": false
+      },
+      "dynamic": {
+        "value": "software/disable_uploads",
+        "enabled": "software/enable"
+      },
+      "id": "w09470",
+      "output": "disable_uploads"
     }
   },
   "grids": {

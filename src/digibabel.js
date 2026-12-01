@@ -254,6 +254,17 @@ function buildRfParamsPayload(encoding, extendedPayload) {
   return payload
 }
 
+// Pick the settings that apply to one port out of the `digibabel` object carried by
+// the "acquisition" event: { encoding, extended_payload, ports: { "<port>": {...} } }.
+// A port with no entry in `ports` follows the station-wide default at the top level.
+// Mirrors digibabelSettingsFor() in config.js; kept local so this module stays
+// independent of the config module.
+function resolvePortSettings(digibabel, port) {
+  const base = digibabel ?? {}
+  const override = base.ports?.[String(port)]
+  return { ...base, ...(override ?? {}) }
+}
+
 function normalizeEncoding(encoding, port) {
   // Accept any case/padding; fall back to the default rather than failing device bring-up.
   if (encoding == null) return DEFAULT_ENCODING
@@ -526,9 +537,12 @@ class DigiBabel {
 
   async applyAcquisitionConfig(config) {
     // Adopt a changed encoding / extended payload setting from acquisition.json.
+    // Each receiver is configured independently: a port-specific entry under
+    // digibabel.ports wins over the station-wide default, so a config change made
+    // on another port leaves this receiver untouched (see the no-op return below).
     if (!this.dev) return
     const port = this.getPort()
-    const settings = config?.digibabel ?? {}
+    const settings = resolvePortSettings(config?.digibabel, port)
     const encoding = normalizeEncoding(settings.encoding, port)
     const extendedPayload = !!(settings.extended_payload ?? DEFAULT_EXTENDED_PAYLOAD)
 
@@ -602,7 +616,7 @@ class DigiBabel {
                   `${RF_MODULE_RESET_ACK_PL.toString(16)} or ${payload.toString('hex')})`)
     }
     
-    if (this.fwVersion == 1 && ack.equals(payload)) {
+    if (this.fwVersion == 1 && ack[0] === RF_MODULE_RESET_ACK_PL) {
       this.fwVersion = 1.1
       console.log(`Updating digibabel firmware version to ${this.fwVersion}`)
       this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })

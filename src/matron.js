@@ -37,9 +37,13 @@ Matron.prototype.devAdded = function(dev) {
     }
     
     // DigiBabel and NanoBabel share the same USB VID:PID (0403:6015); probe to identify.
-    // Pass the DigiBabel RF settings through; LotekProbe hands them to the receiver it creates.
+    // Pass this port's own DigiBabel RF settings through; LotekProbe hands them to the
+    // receiver it creates. Each receiver is configured independently, so resolve the
+    // port-specific entry (falling back to the station-wide default) rather than
+    // handing over the whole station config.
     if (dev.attr.type == "DigiBabel") {
-        this.devices[dev.attr.port] = new LotekProbe(this, dev, Acquisition.digibabel);
+        this.devices[dev.attr.port] =
+            new LotekProbe(this, dev, Acquisition.digibabelFor(dev.attr.port));
     }
 };
 
