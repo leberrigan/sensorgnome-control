@@ -61,13 +61,13 @@ const DEBUG_RAW_HEX = false
 
 // Supported over-the-air encodings.  These select the frequency deviation and bit
 // rate written by the "Set RF parameters" command.
-const ENCODING_CTT = 'ctt'
-const ENCODING_LOTEK = 'lotek'
+const ENCODING_25= 25
+const ENCODING_100 = 100
 
 // Default RF configuration.  Both are overridable per device through the options
-// object handed to the constructor: options.encoding ('ctt' | 'lotek') and
+// object handed to the constructor: options.encoding (25 | 100) and
 // options.extendedPayload (boolean, also accepted as options.extended_payload).
-const DEFAULT_ENCODING = ENCODING_CTT
+const DEFAULT_ENCODING = ENCODING_25
 const DEFAULT_EXTENDED_PAYLOAD = true
 
 // Protocol constants
@@ -104,12 +104,12 @@ const RF_SYNC_WORD_FIELD_LEN = 4 // Width of the sync word field in the payload
 // order; its length becomes the sync word size byte, and the field is zero padded
 // out to RF_SYNC_WORD_FIELD_LEN bytes in the payload.
 const RF_ENCODING_PARAMS = {
-  [ENCODING_CTT]: {
+  [ENCODING_25]: {
     syncWord: Buffer.from([0xD3, 0x91]),
     freqDeviation: 0x19,
     bitRate: 0x19,
   },
-  [ENCODING_LOTEK]: {
+  [ENCODING_100]: {
     syncWord: Buffer.from([0x88, 0x77]),
     freqDeviation: 0x32,
     bitRate: 0x64,
@@ -121,6 +121,52 @@ const DET_OFF_ACK_PL = 0xFF
 const LED_OFF_ACK_PL = 0xFE
 // Timeout for ACK responses
 const CMD_ACK_TIMEOUT_MS = 2000
+
+// ===== Developer-mode message log
+// Every frame sent to, or received from, a DigiBabel is rendered as one line of hex
+// fields and emitted as a "digibabelMsg" event for the dashboard panels:
+//   [TIMESTAMP]  [PORT]  [START]  [PAYLOAD SIZE]  [CMD]  [OPERATION]  [PAYLOAD]  [CRC]  [STOP]
+// Note this layout skips the message-code byte that the wire format carries between the
+// payload size and the command code; it is always 0x00, and the panels expect the fields
+// above. Fields are separated by MSG_LOG_SEP and the payload is padded out so that the
+// CRC and stop columns line up in a monospaced panel. The timestamp is UTC, matching the
+// rest of the dashboard's logs and the timestamps in the data files.
+const MSG_LOG_SEP = '    '
+const MSG_LOG_PAYLOAD_WIDTH = 16 // 8 payload bytes, the widest frame in this protocol
+
+function hex8(v) { return (v & 0xFF).toString(16).padStart(2, '0') }
+
+// "yyyy-mm-dd hh:mm:ss" in UTC, i.e. an ISO timestamp with the 'T' and the fractional
+// seconds taken out.
+function msgLogTimestamp(when) {
+  return when.toISOString().replace('T', ' ').replace(/\..*$/, '')
+}
+
+// Render one complete frame. Reads the bytes back out of the frame buffer rather than
+// taking the fields separately, so a logged line always shows what is actually on the
+// wire -- including a start/stop flag or CRC that isn't what we expected.
+function formatFrameLine(port, frame) {
+  const length = frame[1]
+  const payload = frame.slice(5, 5 + length)
+  return [
+    msgLogTimestamp(new Date()),
+    String(port).padStart(2),
+    hex8(frame[0]),
+    hex8(length),
+    hex8(frame[3]),
+    hex8(frame[4]),
+    payload.toString('hex').padEnd(MSG_LOG_PAYLOAD_WIDTH),
+    hex8(frame[5 + length]) + hex8(frame[6 + length]),
+    hex8(frame[frame.length - 1]),
+  ].join(MSG_LOG_SEP)
+}
+
+// Read the developer-mode flag off the global Acquisition config. A receiver plugged in
+// after boot gets no "acquisition" event until the next config change, so the initial
+// value has to come from here rather than from the event alone.
+function developerModeEnabled() {
+  return typeof Acquisition !== 'undefined' && !!Acquisition?.developer_mode
+}
 
 // CRC-16-CCITT (False) implementation
 // Polynomial: 0x1021, init varies, RefIn/RefOut: False, XorOut: 0x0000
@@ -306,12 +352,19 @@ class DigiBabel {
     this.retries = 0 // number of retries opening the device
     this.initialized = false // whether init messages have been sent
     this.pendingControlAck = null // pending control-command acknowledgement waiter
+    // Gates the sent/received message log below. Toggled from the dashboard at any time.
+    this.developerMode = developerModeEnabled()
     this.fwVersion = 0 // 0 = no READ_CFG support, 1+ = READ_CFG responded with config payload
 
     this.matron.on("devRemoved", (dev) => this.devRemoved(dev))
     // Re-apply RF settings when the acquisition config changes, so a dashboard
     // change takes effect without replugging the receiver.
     this.matron.on("acquisition", (config) => this.applyAcquisitionConfig(config))
+    // Pick up developer-mode changes. Kept separate from applyAcquisitionConfig() because
+    // that one returns early for a removed device and only cares about RF settings.
+    this.matron.on("acquisition", (config) => {
+      if (config && 'developer_mode' in config) this.developerMode = !!config.developer_mode
+    })
 
     this.init_sp()
   }
@@ -405,6 +458,20 @@ class DigiBabel {
     console.log("Starting DigiBabel read stream using SerialPort at", path)
   }
 
+  // Publish one frame to the dashboard message log. Does nothing unless developer mode is
+  // on, so there is no cost to this in normal field operation.
+  logFrame(direction, frame) {
+    if (!this.developerMode) return
+    this.matron.emit("digibabelMsg", {
+      port: this.getPort(),
+      direction,
+      // Lets the dashboard filter out detections, which otherwise swamp the received
+      // panel. Flagged here so the command code stays knowledge of this module.
+      isTag: frame[3] === TAG_DETECTION_CMD,
+      line: formatFrameLine(this.getPort(), frame),
+    })
+  }
+
   sendControlFrame(messageCode, commandCode, operationCode, payload, expectedAckPayload, label) {
     // Send one control command and resolve when a matching protocol-level acknowledgement arrives.
     // If expectedAckPayload is null/undefined, resolve with whatever payload the response carries.
@@ -468,6 +535,7 @@ class DigiBabel {
           return
         }
 
+        this.logFrame('sent', data)
         console.log(`Sent DigiBabel ${label} message to port ${this.getPort()}, waiting for ack`)
       })
     })
@@ -734,6 +802,10 @@ class DigiBabel {
       return false
     }
     
+    // Log the frame before validating its CRC, so corrupted traffic shows up in the
+    // developer panel too -- that is exactly what it is there to show.
+    this.logFrame('received', frame)
+
     // Extract payload and CRC
     const payload = frame.slice(5, 5 + length)
     const crcBytes = frame.slice(5 + length, 5 + length + 2)

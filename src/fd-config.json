@@ -3345,6 +3345,91 @@
       },
       "id": "w04044",
       "output": "developer_mode"
+    },
+    "w02857": {
+      "kind": "Panel",
+      "rows": 6,
+      "cols": 6,
+      "static": {
+        "title": "DigiBabel Messages",
+        "widgets": [
+          "w08498",
+          "w09740",
+          "w05827",
+          "w06026",
+          "w05835"
+        ]
+      },
+      "dynamic": {
+        "visible": "software/developer_mode",
+        "collapsible": "digibabel/exists"
+      },
+      "id": "w02857"
+    },
+    "w06026": {
+      "kind": "TextView",
+      "rows": 4,
+      "cols": 6,
+      "static": {
+        "title": ""
+      },
+      "dynamic": {
+        "text": "digibabel/messages/sent"
+      },
+      "id": "w06026",
+      "output": null
+    },
+    "w05835": {
+      "kind": "TextView",
+      "rows": 4,
+      "cols": 6,
+      "static": {
+        "title": ""
+      },
+      "dynamic": {
+        "text": "digibabel/messages/received"
+      },
+      "id": "w05835",
+      "output": null
+    },
+    "w08498": {
+      "kind": "Toggle",
+      "rows": 1,
+      "cols": 12,
+      "static": {
+        "title": "Ignore tags",
+        "value": "",
+        "show_value": false
+      },
+      "dynamic": {
+        "value": "digibabel/messages/ignore_tags"
+      },
+      "id": "w08498",
+      "output": "digibabel_msg_ignore_tags"
+    },
+    "w09740": {
+      "kind": "TextView",
+      "rows": 1,
+      "cols": 6,
+      "static": {
+        "title": "SENT",
+        "text": "TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP"
+      },
+      "dynamic": {},
+      "id": "w09740",
+      "output": null
+    },
+    "w05827": {
+      "kind": "TextView",
+      "rows": 1,
+      "cols": 6,
+      "static": {
+        "title": "RECEIVED",
+        "text": "TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP"
+      },
+      "dynamic": {},
+      "id": "w05827",
+      "output": null
     }
   },
   "grids": {
@@ -3454,7 +3539,8 @@
       "title": "",
       "widgets": [
         "w00202",
-        "w01967"
+        "w01967",
+        "w02857"
       ],
       "id": "g03145",
       "max_cols": 6,

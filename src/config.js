@@ -10,10 +10,10 @@ const UPDATABLE = [ 'label', 'memo', 'lotek_freq', 'agc', 'burstfinder', 'rtlsdr
 // DigiBabel RF settings. encoding selects the over-the-air sync word / frequency
 // deviation / bit rate set; extended_payload selects the extended payload format.
 // Valid encodings are mirrored from digibabel.js.
-const DIGIBABEL_ENCODING_CTT = 'ctt'
-const DIGIBABEL_ENCODING_LOTEK = 'lotek'
-const DIGIBABEL_ENCODINGS = [DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK]
-const DIGIBABEL_DEFAULTS = { encoding: DIGIBABEL_ENCODING_CTT, extended_payload: true }
+const DIGIBABEL_ENCODING_25 = 'ctt'
+const DIGIBABEL_ENCODING_100 = 'lotek'
+const DIGIBABEL_ENCODINGS = [DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100]
+const DIGIBABEL_DEFAULTS = { encoding: DIGIBABEL_ENCODING_25, extended_payload: true }
 
 // Each DigiBabel receiver is configured independently, keyed by its USB port number
 // (the same key used for per-port plans and gain settings). acquisition.json holds
@@ -314,5 +314,5 @@ class Acquisition {
 }
 
 module.exports = { Acquisition, DIGIBABEL_ENCODINGS, DIGIBABEL_DEFAULTS,
-                   DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK,
+                   DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100,
                    normalizeDigibabelSettings, digibabelSettingsFor }

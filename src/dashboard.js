@@ -8,7 +8,7 @@ const CP = require('child_process')
 const Fs = require('fs')
 const crypto = require('crypto')
 const TimeSeries = require('./timeseries.js')
-const { DIGIBABEL_ENCODING_CTT, DIGIBABEL_ENCODING_LOTEK } = require('./config.js')
+const { DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100 } = require('./config.js')
 
 
 const top100k = Fs.readFileSync("/opt/sensorgnome/web-portal/top-100k-passwords.txt").toString().split('\n')
@@ -20,7 +20,14 @@ const SixfabUpsHat = "/opt/sensorgnome/ups-hat/ups_manager.py"
 const vnstat = "/usr/bin/vnstat"
 const ts_dir = "/data/ts"
 
-const LotekFreqs = [ 166.380, 150.100, 150.500 ]
+const LotekFreqs = [ 166.380, 150.100, 151.500 ]
+
+// DigiBabel developer-mode protocol log: how many lines to keep in each of the
+// digibabel/messages/sent and .../received panels, and how long to batch publishes for.
+// The two panels are kept line-for-line in step (see handle_digibabelMsg), so this is a
+// cap on rows in the combined view, not on messages per direction.
+const DIGIBABEL_MSG_LIMIT = 1000
+const DIGIBABEL_MSG_FLUSH_MS = 500
 
 // Maps dBm to a human-readable quality label; poor/good are the dBm boundary values.
 function signalQuality(dbm, poor, good) {
@@ -46,27 +53,32 @@ function signalColor(dbm, min, max) {
 }
 
 // Port colour matching usb-port-map.vue's portFill logic.
-const COLOR_FSK_UHF = '#7C3AED'  // 434 MHz FSK (CTT-encoding receivers)
-const COLOR_PPM_VHF = '#0D9488'  // 150-200 MHz Lotek PPM
-const COLOR_OTHER   = '#6B7280'
-// A DigiBabel switched to the Lotek encoding sits on the same 434 MHz as a
-// CTT-encoding one, so give it its own colour to tell the two apart at a glance.
-const COLOR_DIGIBABEL_LOTEK = '#3A3DED'
+const COLOR_FSK_25 = '#7C3AED'  // 434 MHz FSK (CTT-encoding receivers)
+const COLOR_FSK_100 = '#C552EF'  // 434 MHz FSK (Lotek-encoding receivers)
+const COLOR_FSK_XXX = '#ef5252'  // 434 MHz FSK (unknown encoding receivers)
+const COLOR_PPM_166 = '#0D9488'  // 166.380 MHz Lotek PPM
+const COLOR_PPM_150 = '#0d9447'  // 150.100 MHz Lotek PPM
+const COLOR_PPM_151 = '#14940d'  // 151.500 MHz Lotek PPM
+const COLOR_PPM_XXX = '#6e940d'  // Other PPM Frequency
+const COLOR_OTHER   = '#6B7280' // Other
 
 // Colour for a device's port number. `encoding` is only consulted for DigiBabel,
 // whose colour follows its configured encoding rather than its (fixed) frequency.
 function devPortColor(type, freq, encoding) {
     const t = (type || '').toLowerCase()
-    if (t.startsWith('digibabel') && encoding === DIGIBABEL_ENCODING_LOTEK)
-        return COLOR_DIGIBABEL_LOTEK
+    if (t.startsWith('digibabel') && encoding === DIGIBABEL_ENCODING_100)
+        return COLOR_FSK_100
     const f = parseFloat(freq)
     if (!isNaN(f) && f > 0) {
-        if (f > 430 && f < 436) return COLOR_FSK_UHF
-        if (f > 140 && f < 200) return COLOR_PPM_VHF
+        if (f > 430 && f < 436) return COLOR_FSK_25
+        if (f == LotekFreqs[0] - 4e-3) return COLOR_PPM_166
+        if (f == LotekFreqs[1] - 4e-3) return COLOR_PPM_150
+        if (f == LotekFreqs[2] - 4e-3) return COLOR_PPM_151
+        if (f > 140 && f < 200) return COLOR_PPM_XXX
         return COLOR_OTHER
     }
-    if (t.startsWith('rtlsdr') || t.startsWith('airspy') || t === 'funcubeproplus') return COLOR_FSK_UHF
-    if (t === 'funcubepro' || t === 'usbaudio') return COLOR_PPM_VHF
+    if (t.startsWith('rtlsdr') || t.startsWith('airspy') || t === 'funcubeproplus') return COLOR_FSK_25
+    if (t === 'funcubepro' || t === 'usbaudio') return COLOR_PPM_166
     return COLOR_OTHER
 }
 
@@ -77,8 +89,8 @@ const MODE_PPM     = "PPM@410b/s"
 
 // Labels for the DigiBabel bit-rate toggle. The toggle selects the encoding, but is
 // labelled by the bit rate that encoding uses: ctt = 25 kb/s, lotek = 100 kb/s.
-const DIGIBABEL_BITRATE_CTT   = "25 kb/s"
-const DIGIBABEL_BITRATE_LOTEK = "100 kb/s"
+const DIGIBABEL_BITRATE_25   = "25 kb/s"
+const DIGIBABEL_BITRATE_100 = "100 kb/s"
 // Labels for the DigiBabel extended-payload toggle (the published value IS the label).
 const DIGIBABEL_PAYLOAD_ON  = "Payload"
 const DIGIBABEL_PAYLOAD_OFF = "No payload"
@@ -88,7 +100,7 @@ const DIGIBABEL_PAYLOAD_OFF = "No payload"
 function devModeLabel(type, encoding) {
     const t = (type || '').toLowerCase()
     if (t.startsWith('digibabel'))
-        return encoding === DIGIBABEL_ENCODING_LOTEK ? MODE_FSK_100 : MODE_FSK_25
+        return encoding === DIGIBABEL_ENCODING_100 ? MODE_FSK_100 : MODE_FSK_25
     if (t === 'ctt/cornellrcvr' || t.startsWith('cttv')) return MODE_FSK_25
     return MODE_PPM
 }
@@ -128,7 +140,7 @@ class Dashboard {
             'sysmonitorData', 'powerStatus', 'powerGraphs', 'powerMitigation',
             'netHotspotState', 'netWifiConfig', 'portmapFile', 'tagDBInfo', 'motusRecv',
             'motusUploadResult', 'netDefaultGw', 'netDNS', 'lotekFreq', 'netCellState', 'netCellReason', "netScanStatus",
-            'netCellInfo', 'netCellConfig', 'cttRadioVersion', 'digibabelRadioVersion', 'nanobabelIdentified', 'vahRate', 'vahFrames', 'devState',
+            'netCellInfo', 'netCellConfig', 'cttRadioVersion', 'digibabelRadioVersion', 'digibabelMsg', 'nanobabelIdentified', 'vahRate', 'vahFrames', 'devState',
             'rtlInfo', 'acquisition', 'gotBurst','airspyInfo',
             "enpi_light_status", "enpi_air_status", "enpi_light_toggle", "enpi_air_toggle","enpi_air_gotData","enpi_light_gotData",
             'enpi_status', 'enpi_sample_rate','enpi_sample_schedule','enpi_aws_buket_name', 'enpi_upload_status',
@@ -144,6 +156,7 @@ class Dashboard {
             'dash_software_enable', 'dash_software_check', 'dash_software_upgrade',
             'dash_allow_shutdown', 'dash_software_shutdown', 'dash_software_restart',
             'dash_disable_uploads', 'dash_developer_mode',
+            'dash_digibabel_msg_ignore_tags',
             'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
@@ -191,6 +204,12 @@ class Dashboard {
 
         // device connection/mode/gain log
         this.devices_log = []
+
+        // DigiBabel protocol message log (developer mode only), one row per frame.
+        // Not persisted: it is a live view, and both panels start empty on restart anyway.
+        this.digibabel_msgs = { sent: [], received: [] }
+        this.digibabel_msgs_timer = null
+        this.digibabel_ignore_tags = true
 
         // time-series
         this.ts = {}
@@ -255,6 +274,10 @@ class Dashboard {
         FlexDash.set('df_tags', this.df_tags)
         FlexDash.set('df_log', "")
         FlexDash.set('devices_log', "")
+        FlexDash.set('digibabel/messages/sent', "")
+        FlexDash.set('digibabel/messages/received', "")
+        FlexDash.set('digibabel/messages/ignore_tags', this.digibabel_ignore_tags)
+        this.updateDigibabelExists()
         FlexDash.set('rtl_sdr_gain', {})
         FlexDash.set('airspy_gain', {})
         FlexDash.set('lotek_show_pulses', "on")
@@ -359,7 +382,7 @@ class Dashboard {
             configWidgets.push({
                 kind: "Toggle", cols: 2,
                 static: { enabled: true, show_value: true,
-                          off_value: DIGIBABEL_BITRATE_CTT, on_value: DIGIBABEL_BITRATE_LOTEK },
+                          off_value: DIGIBABEL_BITRATE_25, on_value: DIGIBABEL_BITRATE_100 },
                 dynamic: { value: `devices/${port}/digibabel_bitrate` },
                 output: `digibabel_bitrate/${port}`,
             })
@@ -717,6 +740,7 @@ class Dashboard {
     handle_setParamError(info) { } // FlexDash.set('param', info) } // {param, error}
     handle_devAdded(info) {
         const port = info.attr.port
+        this.updateDigibabelExists()
         FlexDash.set(`devices/${port}`, this.genDevInfo(info))
         FlexDash.set(`devices/${port}/state`, info.state || 'init')
         // Determine actual mode from plan.pulseFinder + per-port override, mirroring getSensor.
@@ -805,6 +829,7 @@ class Dashboard {
     handle_devRemoved(info) {
         const port = info.attr.port
         this.devicesLogPush(`Port ${port}: disconnected`)
+        this.updateDigibabelExists()
 
         // If this removal is unexpected (not triggered by our toggle cycle), clear any
         // mode override so the device restarts in its default pipeline mode. This breaks
@@ -839,6 +864,59 @@ class Dashboard {
         const l = info.version > v ? String.fromCharCode(96 + (+info.version.toString().split(".")[1])) : ""
         FlexDash.set(`devices/${info.port}/type`, 'DigiBabel-' + v + l)
     }
+    // Developer-mode DigiBabel protocol log. digibabel.js only emits these events while
+    // Acquisition.developer_mode is set, so there is nothing to gate here.
+    //
+    // Every message takes up the same row in BOTH panels: the direction it arrived on gets
+    // the text, the other gets a blank line. The two panels therefore always hold the same
+    // number of lines, so they scroll together and read as one time-ordered table when
+    // placed side by side.
+    //
+    // Publishing is coalesced: a busy receiver can produce a frame per detection, and each
+    // publish re-joins up to DIGIBABEL_MSG_LIMIT lines and pushes the whole string over
+    // socket.io. Batching on a short timer keeps that off the hot path while still looking
+    // live in the browser.
+    handle_digibabelMsg(msg) {
+        // Detections can arrive many times a second and drown out the control traffic the
+        // panel is really there to show, so they can be filtered out. Dropping the message
+        // outright, rather than blanking its row, keeps the two panels in step.
+        if (msg?.isTag && this.digibabel_ignore_tags) return
+        const dir = msg?.direction === 'sent' ? 'sent' : 'received'
+        const other = dir === 'sent' ? 'received' : 'sent'
+        this.digibabel_msgs[dir].push(msg?.line ?? '')
+        this.digibabel_msgs[other].push('')
+        for (const log of Object.values(this.digibabel_msgs))
+            if (log.length > DIGIBABEL_MSG_LIMIT) log.splice(0, log.length - DIGIBABEL_MSG_LIMIT)
+        if (!this.digibabel_msgs_timer) {
+            this.digibabel_msgs_timer = setTimeout(() => {
+                this.digibabel_msgs_timer = null
+                // Both panels change on every message, so both are always republished.
+                for (const d of ['sent', 'received'])
+                    FlexDash.set(`digibabel/messages/${d}`, this.digibabel_msgs[d].join('\n'))
+            }, DIGIBABEL_MSG_FLUSH_MS)
+        }
+    }
+
+    // Toggle: filter tag detections out of the received panel. A live view filter only —
+    // detections are still logged and uploaded as usual, and lines already in the panel are
+    // left alone, so this takes effect from the next frame on.
+    handle_dash_digibabel_msg_ignore_tags(value) {
+        this.digibabel_ignore_tags = value
+        FlexDash.set('digibabel/messages/ignore_tags', this.digibabel_ignore_tags)
+    }
+
+    // Publish whether any DigiBabel is currently plugged in, so the dashboard can hide the
+    // DigiBabel panel when it is irrelevant. Keys off attr.radio rather than attr.type:
+    // DigiBabels and NanoBabels share a USB VID:PID and both arrive typed "DigiBabel", and
+    // it is lotekprobe that re-stamps the NanoBabels (hence the call from
+    // handle_nanobabelIdentified below). Recomputed from scratch on every device change,
+    // so it cannot drift out of step with HubMan.
+    updateDigibabelExists() {
+        const exists = Object.values(HubMan.devs || {})
+            .some(d => d?.attr?.radio === 'DigiBabel')
+        FlexDash.set('digibabel/exists', exists)
+    }
+
     handle_nanobabelIdentified(info) {
         const port = info.port
         FlexDash.set(`devices/${port}/type`, 'NanoBabel')
@@ -848,6 +926,7 @@ class Dashboard {
         FlexDash.set(`devices/${port}/mode`, devModeLabel('NanoBabel'))
         // attr.radio is now "NanoBabel" — refresh the radio counter
         FlexDash.set(`radios`, this.updateNumRadios())
+        this.updateDigibabelExists()
         // devAdded ran tsAddDevice before the probe completed, so it created a CTT-style
         // time series (because attr.radio was still "DigiBabel"). Recreate it correctly.
         const dev = HubMan.devs[port]
@@ -919,8 +998,8 @@ class Dashboard {
         FlexDash.set(`devices/${port}/digibabel_payload`,
             cfg.extended_payload ? DIGIBABEL_PAYLOAD_ON : DIGIBABEL_PAYLOAD_OFF)
         FlexDash.set(`devices/${port}/digibabel_bitrate`,
-            cfg.encoding === DIGIBABEL_ENCODING_LOTEK ? DIGIBABEL_BITRATE_LOTEK
-                                                      : DIGIBABEL_BITRATE_CTT)
+            cfg.encoding === DIGIBABEL_ENCODING_100 ? DIGIBABEL_BITRATE_100
+                                                      : DIGIBABEL_BITRATE_25)
         FlexDash.set(`devices/${port}/mode`, devModeLabel(type, cfg.encoding))
         // DigiBabel is fixed at 434 MHz, so only the encoding moves the colour
         FlexDash.set(`devices/${port}/color`, devPortColor(type, 434, cfg.encoding))
@@ -936,9 +1015,9 @@ class Dashboard {
     }
 
     handle_dash_digibabel_bitrate(port, v) {
-        const lotek = v === DIGIBABEL_BITRATE_LOTEK || v === DIGIBABEL_ENCODING_LOTEK || v === true
+        const lotek = v === DIGIBABEL_BITRATE_100 || v === DIGIBABEL_ENCODING_100 || v === true
         this.updateDigiBabelConfig(port, 'encoding',
-            lotek ? DIGIBABEL_ENCODING_LOTEK : DIGIBABEL_ENCODING_CTT)
+            lotek ? DIGIBABEL_ENCODING_100 : DIGIBABEL_ENCODING_25)
     }
 
     handle_dash_digibabel_payload(port, v) {
