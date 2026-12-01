@@ -143,7 +143,7 @@ class Dashboard {
             'dash_upload_tagdb', 'dash_df_enable', 'dash_df_tags', 'dash_software_reboot',
             'dash_software_enable', 'dash_software_check', 'dash_software_upgrade',
             'dash_allow_shutdown', 'dash_software_shutdown', 'dash_software_restart',
-            'dash_disable_uploads',
+            'dash_disable_uploads', 'dash_developer_mode',
             'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
@@ -900,6 +900,8 @@ class Dashboard {
         // moves itself when clicked -- it only follows its value input -- so this publish is
         // what actually positions the switch, both at startup and after every change.
         FlexDash.set('software/disable_uploads', !!config.disable_uploads)
+        // sync the "Developer mode" toggle, same reasoning as disable_uploads above
+        FlexDash.set('software/developer_mode', !!config.developer_mode)
         // sync the DigiBabel RF settings toggles in the device panels' Config pop-ups
         this.syncDigiBabelAll()
     }
@@ -1999,6 +2001,17 @@ class Dashboard {
         // Re-enabling: kick an upload right away rather than waiting for the next datafile
         // rotation (up to an hour) to drain whatever piled up while uploads were off.
         if (!disable) MotusUp.uploadSoon(true)
+    }
+
+    // Developer mode: exposes extra diagnostics/unsafe-for-field controls elsewhere in the
+    // codebase. Persisted in acquisition.json so it survives a reboot, and readable anywhere
+    // as Acquisition.developer_mode (the "acquisition" matron event also carries it).
+    handle_dash_developer_mode(value) {
+        const enabled = !!value
+        Acquisition.update({ developer_mode: enabled })
+        // Re-publish unconditionally, even when Acquisition.update() saw no change, so the
+        // switch snaps back to the real state instead of sitting where the click left it.
+        FlexDash.set('software/developer_mode', enabled)
     }
 
     // toggle to enable/disable all the software update functionality

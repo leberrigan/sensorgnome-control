@@ -1329,7 +1329,7 @@
     },
     "w08547": {
       "kind": "Panel",
-      "rows": 3,
+      "rows": 4,
       "cols": 3,
       "static": {
         "title": "DANGER ZONE",
@@ -1341,7 +1341,8 @@
           "w05346",
           "w04824",
           "w02046",
-          "w09470"
+          "w09470",
+          "w04044"
         ],
         "solid": true
       },
@@ -3328,6 +3329,22 @@
       },
       "id": "w03457",
       "output": ""
+    },
+    "w04044": {
+      "kind": "Toggle",
+      "rows": 1,
+      "cols": 3,
+      "static": {
+        "title": "Developer mode",
+        "popup_info": "Developer mode enables additional test features.",
+        "show_value": false
+      },
+      "dynamic": {
+        "value": "software/developer_mode",
+        "enabled": "software/enable"
+      },
+      "id": "w04044",
+      "output": "developer_mode"
     }
   },
   "grids": {

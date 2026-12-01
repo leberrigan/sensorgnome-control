@@ -5,7 +5,7 @@ var Fsp = require("fs").promises
 
 // fields that can be updated
 const UPDATABLE = [ 'label', 'memo', 'lotek_freq', 'agc', 'burstfinder', 'rtlsdr', 'gnuradio_enabled',
-                    'digibabel', 'disable_uploads']
+                    'digibabel', 'disable_uploads', 'developer_mode']
 
 // DigiBabel RF settings. encoding selects the over-the-air sync word / frequency
 // deviation / bit rate set; extended_payload selects the extended payload format.
@@ -64,6 +64,10 @@ class Acquisition {
             // Coerced to a bool so a hand-edited file can't leave a string here that the
             // dashboard toggle and motus_up would then read as truthy.
             d.disable_uploads = !!d.disable_uploads
+            // ensure the developer-mode flag is defined, default off. Coerced to a bool for
+            // the same reason as disable_uploads: a hand-edited file shouldn't be able to
+            // leave a string here that consumers read as truthy.
+            d.developer_mode = !!d.developer_mode
             // insert default burstfinder output settings
             const bf_def = {
                 filter_file: false,
