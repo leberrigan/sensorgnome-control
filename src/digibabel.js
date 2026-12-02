@@ -192,7 +192,7 @@ const MSG_LOG_COLS = [
 ]
 const MSG_LOG_HEADER = MSG_LOG_COLS.map(c => c.label.padEnd(c.width)).join('')
 
-function hex8(v) { return (v & 0xFF).toString(16).padStart(2, '0') }
+function hex8(v) { return (v & 0xFF).toString(16).toUpperCase().padStart(2, '0') }
 
 // Lay one row of values out in the columns above.
 function msgLogRow(values) {
@@ -222,7 +222,7 @@ function formatFrameLine(port, direction, frame) {
     hex8(length),
     hex8(frame[3]),
     hex8(frame[4]),
-    payload.toString('hex'),
+    payload.toString('hex').toUpperCase(),
     hex8(frame[5 + length]) + hex8(frame[6 + length]),
     hex8(frame[frame.length - 1]),
   ])
@@ -590,7 +590,7 @@ class DigiBabel {
       if (this.debugRawHex) {
         const port = this.dev?.attr?.port ?? '?'
         const ts = (Date.now() / 1000).toFixed(3)
-        console.log(`DigiBabel raw rx port ${port} ts=${ts} len=${data.length} hex=${data.toString('hex')}`)
+        console.log(`DigiBabel raw rx port ${port} ts=${ts} len=${data.length} hex=${data.toString('hex').toUpperCase()}`)
       }
       this.buffer = Buffer.concat([this.buffer, data])
       this.processBuffer()
@@ -632,7 +632,7 @@ class DigiBabel {
     if (this.debugRawHex) {
       const port = this.getPort()
       const ts = (Date.now() / 1000).toFixed(3)
-      console.log(`DigiBabel raw tx port ${port} ts=${ts} len=${data.length} hex=${data.toString('hex')}`)
+      console.log(`DigiBabel raw tx port ${port} ts=${ts} len=${data.length} hex=${data.toString('hex').toUpperCase()}`)
     }
 
     return new Promise((resolve, reject) => {
@@ -698,7 +698,7 @@ class DigiBabel {
     this.pendingControlAck = null
 
     if (pending.allowAnyAckPayload) {
-      console.log(`Received DigiBabel response for ${pending.label} on port ${this.getPort()}: payload=${payload.toString('hex')}`)
+      console.log(`Received DigiBabel response for ${pending.label} on port ${this.getPort()}: payload=${payload.toString('hex').toUpperCase()}`)
       pending.resolve(payload)
       return true
     }
@@ -707,8 +707,8 @@ class DigiBabel {
       console.log(`Received DigiBabel ack for ${pending.label} on port ${this.getPort()}`)
       pending.resolve(payload)
     } else {
-      const payloadHex = payload.toString('hex')
-      const expectedHex = pending.expectedAckPayload.toString('hex')
+      const payloadHex = payload.toString('hex').toUpperCase()
+      const expectedHex = pending.expectedAckPayload.toString('hex').toUpperCase()
       const err = new Error(`Unexpected ack payload for ${pending.label}: ${payloadHex} (expected ${expectedHex})`)
       console.log(err.message)
       pending.reject(err)
@@ -740,16 +740,16 @@ class DigiBabel {
 
     console.log(
       `DigiBabel config on port ${this.getPort()}: ` +
-      `receiverSerial=0x${receiverSerial.toString(16).padStart(8, '0').toUpperCase()}, ` +
-      `echoedPayload=0x${echoedPayload.toString(16).padStart(2, '0')}, ` +
+      `receiverSerial=0x${receiverSerial.toString(16).toUpperCase().padStart(8, '0').toUpperCase()}, ` +
+      `echoedPayload=0x${echoedPayload.toString(16).toUpperCase().padStart(2, '0')}, ` +
       `detectionForwarding=${detForwarding !== 0 ? 'on' : 'off'} ` +
-      `(0x${detForwarding.toString(16).padStart(2, '0')})`
+      `(0x${detForwarding.toString(16).toUpperCase().padStart(2, '0')})`
     )
 
     if (echoedPayload !== READ_CFG_PL) {
       console.log(
         `Unexpected READ_CFG echoed payload on port ${this.getPort()}: ` +
-        `0x${echoedPayload.toString(16).padStart(2, '0')} (expected 0x${READ_CFG_PL.toString(16).padStart(2, '0')})`
+        `0x${echoedPayload.toString(16).toUpperCase().padStart(2, '0')} (expected 0x${READ_CFG_PL.toString(16).toUpperCase().padStart(2, '0')})`
       )
     }
 
@@ -833,8 +833,8 @@ class DigiBabel {
     const ackOk = (ack.length === 1 && ack[0] === RF_MODULE_RESET_ACK_PL) || ack.equals(payload)
     if (!ackOk) {
       console.log(`DigiBabel port ${this.getPort()}: unexpected RF module reset ack ` +
-                  `${ack.toString('hex')} (expected ` +
-                  `${RF_MODULE_RESET_ACK_PL.toString(16)} or ${payload.toString('hex')})`)
+                  `${ack.toString('hex').toUpperCase()} (expected ` +
+                  `${RF_MODULE_RESET_ACK_PL.toString(16).toUpperCase()} or ${payload.toString('hex').toUpperCase()})`)
     }
     
     if (this.fwVersion == 1 && ack[0] === RF_MODULE_RESET_ACK_PL) {
@@ -994,7 +994,7 @@ class DigiBabel {
         const ack = await this.sendControlFrame(CMD_MSG_CODE, SET_SERIAL_CMD_CODE, CMD_OP_CODE,
                                                 buildSetSerialPayload(newSerial), null, label)
         console.log(`DigiBabel port ${port}: ${label} answered ` +
-                    (ack.length > 0 ? `0x${ack.toString('hex')}` : 'with an empty payload'))
+                    (ack.length > 0 ? `0x${ack.toString('hex').toUpperCase()}` : 'with an empty payload'))
       } catch (e) {
         throw new Error(`the receiver did not accept the set-serial-number command ` +
                         `(${e.message}); look for an invalid-command (0x83) reply in the ` +
@@ -1147,7 +1147,7 @@ class DigiBabel {
       const ack = await this.sendControlFrame(CMD_MSG_CODE, commandCode, operationCode,
                                               payloadBuffer, null, label)
       this.reportResult("digibabelCmdResult", ack.length > 0
-        ? `${label}: answered 0x${ack.toString('hex')}`
+        ? `${label}: answered 0x${ack.toString('hex').toUpperCase()}`
         : `${label}: answered with an empty payload`)
     } catch (e) {
       this.reportResult("digibabelCmdResult", `${label}: ${e.message}`)
@@ -1388,10 +1388,10 @@ class DigiBabel {
       if (commandCode === TAG_DETECTION_CMD) {
         // USB-level CRC failed, so this detection is ignored and never emitted as gotTag.
         console.log(`Discarded DigiBabel detection on port ${port} due to USB CRC mismatch: ` +
-                    `received 0x${crcReceived.toString(16)}, computed 0x${crcComputed.toString(16)}, core=${core.toString('hex')}`)
+                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}, core=${core.toString('hex').toUpperCase()}`)
       } else {
         console.log(`CRC mismatch in DigiBabel frame on port ${port}: ` +
-                    `received 0x${crcReceived.toString(16)}, computed 0x${crcComputed.toString(16)}, core=${core.toString('hex')}`)
+                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}, core=${core.toString('hex').toUpperCase()}`)
       }
       return false
     }
@@ -1407,9 +1407,9 @@ class DigiBabel {
     } else {
       // Other command responses (could be init responses, status, etc.)
       console.log(`DigiBabel response on port ${port}: ` +
-                  `cmd=0x${commandCode.toString(16).padStart(2, '0')}, ` +
-                  `op=0x${operationCode.toString(16).padStart(2, '0')}, ` +
-                  `payload=${payload.toString('hex')}`)
+                  `cmd=0x${commandCode.toString(16).toUpperCase().padStart(2, '0')}, ` +
+                  `op=0x${operationCode.toString(16).toUpperCase().padStart(2, '0')}, ` +
+                  `payload=${payload.toString(16).toUpperCase()}`)
     }
 
     return true
@@ -1445,7 +1445,7 @@ class DigiBabel {
         const { correctedCodeword, corrected } = hamming74ErrorCorrection(originalByte)
         tagOnlyCorrected[i] = correctedCodeword
         if (corrected) {
-          hammingCorrections.push(`byte[${i}] 0x${originalByte.toString(16).padStart(2, '0')}->0x${correctedCodeword.toString(16).padStart(2, '0')}`)
+          hammingCorrections.push(`byte[${i}] 0x${originalByte.toString(16).toUpperCase().padStart(2, '0')}->0x${correctedCodeword.toString(16).toUpperCase().padStart(2, '0')}`)
         }
       }
       if (hammingCorrections.length > 0) {
@@ -1479,7 +1479,7 @@ class DigiBabel {
       rssiRaw = 255
     }
 
-    const tagId = tagOnlyForRecord.toString('hex')
+    const tagId = tagOnlyForRecord.toString('hex').toUpperCase();
     
     let rssiDb
     rssiDb = -rssiRaw / 2 // Formula provided by Lotek
@@ -1490,7 +1490,7 @@ class DigiBabel {
     // Build the record in the expected format: T<port>,<timestamp>,<tagid>,<rssi>,<valid>[,<extraPayloadHex>]
     // For payloads with at least 6 bytes, add an extra column for bytes after index 5.
     // Exactly 6-byte payloads still include the empty trailing column.
-    const extraPayloadHex = payload.length >= 6 ? payload.slice(6).toString('hex') : null
+    const extraPayloadHex = payload.length >= 6 ? payload.slice(6).toString('hex').toUpperCase() : null
     const lifetagRecord = `T${port},${nowSecs},${tagId},${rssiDb.toFixed(1)},${valid}` +
                 (extraPayloadHex !== null ? `,${extraPayloadHex}` : '')
     
