@@ -48,8 +48,21 @@
 //   The device acknowledges by echoing the request payload back verbatim.  The RF
 //   module must then be reset (COMMAND_CODE 0x11) for the new parameters to take
 //   effect.
+//
+//   Setting a receiver's serial number ("Set receiver serial number", COMMAND_CODE
+//   0x10, OPERATION_CODE 0x00) carries a 4-byte payload: the new serial number, LSB
+//   first, the same order READ_CFG reports a receiver's serial in. The acknowledgement
+//   form is not documented, so any is accepted, and the write is confirmed by reading
+//   the config back rather than by what the acknowledgement says.
+//
+//   A receiver reports nothing about its own RF configuration, so what was last written
+//   to each one is remembered by serial number in digibabelstore.js -- see that file for
+//   why that is harder than it sounds, and for what the power-cycle flag means. The
+//   store is reached as the global DigiBabelStore, the same way this module reaches
+//   Acquisition and LifetagOut, so that it stays loadable on its own.
 
 const {SerialPort} = require('serialport')
+const Store = require('./digibabelstore.js')
 
 // Guard to enumerate available serial ports only once per module load for debugging.
 let didEnum = false
@@ -63,6 +76,19 @@ const DEBUG_RAW_HEX = false
 // rate written by the "Set RF parameters" command.
 const ENCODING_25= 25
 const ENCODING_100 = 100
+
+// Encoding names accepted from the acquisition config, mapped to the canonical key in
+// RF_ENCODING_PARAMS. config.js stores the brand spellings ('ctt' / 'lotek', see
+// DIGIBABEL_ENCODING_25 / DIGIBABEL_ENCODING_100 there); the bit-rate spellings are
+// accepted too, so a hand-edited acquisition.json can use either. Without the brand
+// spellings here a config saying 'lotek' matched nothing and silently fell back to the
+// default encoding, i.e. the dashboard's 100 kb/s toggle had no effect on the receiver.
+const ENCODING_ALIASES = {
+  ctt: ENCODING_25,
+  '25': ENCODING_25,
+  lotek: ENCODING_100,
+  '100': ENCODING_100,
+}
 
 // Default RF configuration.  Both are overridable per device through the options
 // object handed to the constructor: options.encoding (25 | 100) and
@@ -86,6 +112,14 @@ const READ_CFG_OP_CODE = 0x01 // Operation code to read config (used with DET_ON
 const READ_CFG_PL = 0x00 // Command payload to read current config (returns current config in ACK payload)
 // Bytes to disable LED blinking during detections (Lotek notes that LED blinking can reduce the max detection rate)
 const LED_OFF_CMD_CODE = 0x0E // Command code
+// "Set receiver serial number": the 4-byte payload is the new serial number, LSB
+// first, which is the byte order the receiver reports its own serial in. See
+// DigiBabel.setSerialNumber() for why guessing that is safe here.
+const SET_SERIAL_CMD_CODE = 0x10 // Command code
+const SET_SERIAL_PL_LEN = 4 // Payload length: a 32-bit serial number
+// Highest serial number that may be written. 0 and 0xFFFFFFFF are left alone as the
+// values a blank or erased EEPROM reads back as.
+const SET_SERIAL_MAX = 0xFFFFFFFE
 // Bytes to reset RF module. Required for new RF parameters to take effect.
 const RF_MODULE_RESET_CODE = 0x11 // Command code
 const RF_MODULE_RESET_PL = 0x01 // Command payload
@@ -123,42 +157,75 @@ const LED_OFF_ACK_PL = 0xFE
 const CMD_ACK_TIMEOUT_MS = 2000
 
 // ===== Developer-mode message log
-// Every frame sent to, or received from, a DigiBabel is rendered as one line of hex
-// fields and emitted as a "digibabelMsg" event for the dashboard panels:
-//   [TIMESTAMP]  [PORT]  [START]  [PAYLOAD SIZE]  [CMD]  [OPERATION]  [PAYLOAD]  [CRC]  [STOP]
-// Note this layout skips the message-code byte that the wire format carries between the
-// payload size and the command code; it is always 0x00, and the panels expect the fields
-// above. Fields are separated by MSG_LOG_SEP and the payload is padded out so that the
-// CRC and stop columns line up in a monospaced panel. The timestamp is UTC, matching the
-// rest of the dashboard's logs and the timestamps in the data files.
-const MSG_LOG_SEP = '    '
-const MSG_LOG_PAYLOAD_WIDTH = 16 // 8 payload bytes, the widest frame in this protocol
+// Every frame sent to, or received from, a DigiBabel is rendered as one line of
+// fixed-width columns and emitted as a "digibabelMsg" event for the dashboard panels:
+//
+//   DIR TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP
+//
+// DIR is an arrow giving the direction the frame travelled; everything from START on is
+// hex. Note the layout skips the message-code byte that the wire format carries between
+// the payload size and the command code; it is always 0x00.
+//
+// Both that header (exported as MSG_LOG_HEADER, which the dashboard publishes into the
+// header widget above each panel) and the data lines are generated from MSG_LOG_COLS, so
+// the two cannot drift apart. Each column's width includes the gap that follows it, and
+// fits the widest value this protocol routinely produces -- an 8-byte RF configuration
+// write, or a 6-byte detection -- so only an extended-payload detection can overflow one;
+// see msgLogRow for what happens then. A "right" column is right-aligned under its label
+// -- a one- and a two-digit port number then line up with each other -- and everything
+// else is left-aligned at it.
+//
+// Timestamps are UTC, to the millisecond: frames in a burst arrive inside the same second.
+const MSG_LOG_DIR_SENT = '\u25BA'  // towards the receiver
+const MSG_LOG_DIR_RECV = '\u25C4'  // from the receiver
+const MSG_LOG_COLS = [
+  { label: 'DIR',     width:  4 },
+  { label: 'TS',      width: 26 },
+  { label: 'PORT',    width:  6 },
+  { label: 'START',   width:  6 },
+  { label: 'SIZE',    width:  6 },
+  { label: 'CMD',     width:  6 },
+  { label: 'OP',      width:  6 },
+  { label: 'PAYLOAD', width: 44 },
+  { label: 'CRC',     width:  8 },
+  { label: 'STOP',    width:  0 }, // last column: nothing to pad out to
+]
+const MSG_LOG_HEADER = MSG_LOG_COLS.map(c => c.label.padEnd(c.width)).join('')
 
 function hex8(v) { return (v & 0xFF).toString(16).padStart(2, '0') }
 
-// "yyyy-mm-dd hh:mm:ss" in UTC, i.e. an ISO timestamp with the 'T' and the fractional
-// seconds taken out.
+// Lay one row of values out in the columns above.
+function msgLogRow(values) {
+  return MSG_LOG_COLS.map((c, i) => {
+    const v = String(values[i] ?? '')
+    return v.length >= c.width ? v + ' ' : v.padEnd(c.width)
+  }).join('').trimEnd()
+}
+
+// "yyyy-mm-dd hh:mm:ss.mmm" in UTC, i.e. an ISO timestamp with the 'T' and the trailing
+// 'Z' taken out.
 function msgLogTimestamp(when) {
-  return when.toISOString().replace('T', ' ').replace(/\..*$/, '')
+  return when.toISOString().replace('T', ' ').replace('Z', '')
 }
 
 // Render one complete frame. Reads the bytes back out of the frame buffer rather than
 // taking the fields separately, so a logged line always shows what is actually on the
 // wire -- including a start/stop flag or CRC that isn't what we expected.
-function formatFrameLine(port, frame) {
+function formatFrameLine(port, direction, frame) {
   const length = frame[1]
   const payload = frame.slice(5, 5 + length)
-  return [
+  return msgLogRow([
+    direction === 'sent' ? MSG_LOG_DIR_SENT : MSG_LOG_DIR_RECV,
     msgLogTimestamp(new Date()),
-    String(port).padStart(2),
+    String(port),
     hex8(frame[0]),
     hex8(length),
     hex8(frame[3]),
     hex8(frame[4]),
-    payload.toString('hex').padEnd(MSG_LOG_PAYLOAD_WIDTH),
+    payload.toString('hex'),
     hex8(frame[5 + length]) + hex8(frame[6 + length]),
     hex8(frame[frame.length - 1]),
-  ].join(MSG_LOG_SEP)
+  ])
 }
 
 // Read the developer-mode flag off the global Acquisition config. A receiver plugged in
@@ -166,6 +233,14 @@ function formatFrameLine(port, frame) {
 // value has to come from here rather than from the event alone.
 function developerModeEnabled() {
   return typeof Acquisition !== 'undefined' && !!Acquisition?.developer_mode
+}
+
+// Reach the configuration store, which main.js constructs as a global. Returns null
+// when there isn't one, so this module keeps working (writing RF parameters on every
+// device bring-up, as it did before the store existed) in a harness that doesn't set
+// one up.
+function digibabelStore() {
+  return typeof DigiBabelStore !== 'undefined' ? DigiBabelStore : null
 }
 
 // CRC-16-CCITT (False) implementation
@@ -300,6 +375,14 @@ function buildRfParamsPayload(encoding, extendedPayload) {
   return payload
 }
 
+function buildSetSerialPayload(serial) {
+  // Build the 4-byte "Set receiver serial number" payload: the serial number LSB
+  // first, matching the order READ_CFG reports it in (see logReadConfigPayload).
+  const payload = Buffer.alloc(SET_SERIAL_PL_LEN)
+  payload.writeUInt32LE(serial >>> 0, 0)
+  return payload
+}
+
 // Pick the settings that apply to one port out of the `digibabel` object carried by
 // the "acquisition" event: { encoding, extended_payload, ports: { "<port>": {...} } }.
 // A port with no entry in `ports` follows the station-wide default at the top level.
@@ -312,13 +395,46 @@ function resolvePortSettings(digibabel, port) {
 }
 
 function normalizeEncoding(encoding, port) {
-  // Accept any case/padding; fall back to the default rather than failing device bring-up.
+  // Accept any case/padding and either spelling (see ENCODING_ALIASES); fall back to
+  // the default rather than failing device bring-up. Always returns one of the
+  // canonical RF_ENCODING_PARAMS keys, so callers can compare results with ===.
   if (encoding == null) return DEFAULT_ENCODING
   const normalized = String(encoding).trim().toLowerCase()
-  if (RF_ENCODING_PARAMS[normalized]) return normalized
+  const canonical = ENCODING_ALIASES[normalized]
+  if (canonical != null) return canonical
   console.log(`Unknown DigiBabel encoding '${encoding}' on port ${port}; ` +
               `falling back to '${DEFAULT_ENCODING}'`)
   return DEFAULT_ENCODING
+}
+
+// ===== Developer-mode command sending
+// The dashboard's "Send command" pop-up sends a hand-written command to one receiver.
+// It exists to capture exchanges whose wire format is not known here yet -- the
+// set-serial-number command (0x10) below being the one that matters -- so it sends what it
+// is given and reports what comes back, rather than offering a list of known commands.
+//
+// A payload longer than this would not fit the protocol's single length byte alongside a
+// command worth sending; the longest this module itself sends is the 8-byte RF parameter
+// write.
+const SEND_CMD_MAX_PAYLOAD = 10
+
+// Read one hex byte written any of the ways a person reasonably might: "0x0b", "0B", "b".
+// Returns null for anything that is not one byte, so the caller can say so rather than
+// quietly sending a zero.
+function parseHexByte(text) {
+  const s = String(text ?? '').trim().replace(/^0x/i, '')
+  if (!/^[0-9a-f]{1,2}$/i.test(s)) return null
+  return parseInt(s, 16)
+}
+
+// Read a payload written as hex bytes, with or without "0x" and with any of the usual
+// separators between them: "01 02 0a", "0x01,0x02", "01020a". Empty means an empty
+// payload, which is what most commands take. Returns null if it is not whole bytes of hex.
+function parseHexPayload(text) {
+  const s = String(text ?? '').trim().replace(/0x/gi, '').replace(/[\s,:_.-]+/g, '')
+  if (s.length === 0) return Buffer.alloc(0)
+  if (!/^[0-9a-f]+$/i.test(s) || s.length % 2 !== 0) return null
+  return Buffer.from(s, 'hex')
 }
 
 function normalizePayload(payload) {
@@ -355,8 +471,19 @@ class DigiBabel {
     // Gates the sent/received message log below. Toggled from the dashboard at any time.
     this.developerMode = developerModeEnabled()
     this.fwVersion = 0 // 0 = no READ_CFG support, 1+ = READ_CFG responded with config payload
+    // Identity and configuration state, all filled in during init: the serial number
+    // read off the receiver, which model it turned out to be, whether it is holding a
+    // configuration it hasn't started using yet, and the other port reporting the same
+    // serial number if there is one.
+    this.serial = null
+    this.model = Store.MODEL_UNKNOWN
+    this.powerCyclePending = false
+    this.conflictPort = null
 
     this.matron.on("devRemoved", (dev) => this.devRemoved(dev))
+    // A receiver sharing this one's serial number being plugged in or pulled out changes
+    // whether this one is in a clash, without anything happening on this port.
+    this.matron.on("digibabelClaims", (serial) => this.refreshConflict(serial))
     // Re-apply RF settings when the acquisition config changes, so a dashboard
     // change takes effect without replugging the receiver.
     this.matron.on("acquisition", (config) => this.applyAcquisitionConfig(config))
@@ -364,6 +491,15 @@ class DigiBabel {
     // that one returns early for a removed device and only cares about RF settings.
     this.matron.on("acquisition", (config) => {
       if (config && 'developer_mode' in config) this.developerMode = !!config.developer_mode
+    })
+    // Developer-mode actions from the dashboard. Both are addressed to a port, since the
+    // dashboard holds no reference to these instances, and only the instance that opened a
+    // receiver's serial port can write to it. A removed device ignores them.
+    this.matron.on("digibabelSendCommand", (req) => {
+      if (this.dev && String(req?.port) === String(this.getPort())) this.sendDeveloperCommand(req)
+    })
+    this.matron.on("digibabelSetSerial", (req) => {
+      if (this.dev && String(req?.port) === String(this.getPort())) this.setSerialFromDashboard()
     })
 
     this.init_sp()
@@ -401,8 +537,14 @@ class DigiBabel {
   devRemoved(dev) {
     // React only to removal of this specific device and clear local handle.
     if (!this.dev || dev.path != this.dev.path) return
+    const port = this.getPort()
     this.close()
     this.dev = null
+    // Give up this port's hold on its serial number, and tell any receiver that was
+    // clashing with it, since pulling this one out may have ended the clash.
+    const store = digibabelStore()
+    if (!store || this.serial == null) return
+    for (const key of store.release(port)) this.matron.emit("digibabelClaims", parseInt(key, 16))
   }
 
   init_sp() {
@@ -468,7 +610,7 @@ class DigiBabel {
       // Lets the dashboard filter out detections, which otherwise swamp the received
       // panel. Flagged here so the command code stays knowledge of this module.
       isTag: frame[3] === TAG_DETECTION_CMD,
-      line: formatFrameLine(this.getPort(), frame),
+      line: formatFrameLine(this.getPort(), direction, frame),
     })
   }
 
@@ -575,8 +717,14 @@ class DigiBabel {
   }
 
   logReadConfigPayload(configPayload) {
-    // READ_CFG response payload layout:
-    // bytes 0..3: receiver serial number, byte 4: echoed command payload, byte 5: extended payload enable status.
+    // READ_CFG response payload layout (6 bytes):
+    //   bytes 0..3: receiver serial number, LSB first
+    //   byte 4:     echoed read-config command code (0x00)
+    //   byte 5:     detection forwarding state (0x01 = forwarding on)
+    // Note what is NOT in here: the receiver reports nothing about its bit rate,
+    // frequency deviation or payload format, so there is no way to read a receiver's
+    // RF configuration back off it. The "Read current config" command (0x00) returns
+    // this same payload and so adds nothing.
     if (!Buffer.isBuffer(configPayload)) {
       throw new Error('Invalid READ_CFG response: payload is not a Buffer')
     }
@@ -584,15 +732,18 @@ class DigiBabel {
       throw new Error(`Invalid READ_CFG response length ${configPayload.length}; expected 6 bytes`)
     }
 
-    const receiverSerialHex = configPayload.slice(0, 4).toString('hex')
+    // Little endian on the wire, so read it back as a number and print it the way the
+    // serial numbers are quoted elsewhere (every DBU-1 ships as 0x10B20749).
+    const receiverSerial = configPayload.readUInt32LE(0)
     const echoedPayload = configPayload[4] & 0xFF
-    const extPayloadStatus = configPayload[5] & 0xFF
-    const extPayloadEnabled = extPayloadStatus !== 0
+    const detForwarding = configPayload[5] & 0xFF
 
     console.log(
-      `DigiBabel config on port ${this.getPort()}: receiverSerial=0x${receiverSerialHex}, ` +
+      `DigiBabel config on port ${this.getPort()}: ` +
+      `receiverSerial=0x${receiverSerial.toString(16).padStart(8, '0').toUpperCase()}, ` +
       `echoedPayload=0x${echoedPayload.toString(16).padStart(2, '0')}, ` +
-      `extendedPayload=${extPayloadEnabled ? 'enabled' : 'disabled'} (0x${extPayloadStatus.toString(16).padStart(2, '0')})`
+      `detectionForwarding=${detForwarding !== 0 ? 'on' : 'off'} ` +
+      `(0x${detForwarding.toString(16).padStart(2, '0')})`
     )
 
     if (echoedPayload !== READ_CFG_PL) {
@@ -601,6 +752,8 @@ class DigiBabel {
         `0x${echoedPayload.toString(16).padStart(2, '0')} (expected 0x${READ_CFG_PL.toString(16).padStart(2, '0')})`
       )
     }
+
+    return receiverSerial
   }
 
   async applyAcquisitionConfig(config) {
@@ -634,7 +787,7 @@ class DigiBabel {
       // Stop detections while the RF module is reconfigured and reset, then resume.
       await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE,
         Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
-      await this.setRfParameters()
+      await this.configureFromStore()
       if (!this.dev || !this.sp?.isOpen) return
       await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE,
         Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
@@ -694,6 +847,420 @@ class DigiBabel {
     await delay(RF_MODULE_RESET_SETTLE_MS)
   }
 
+
+  // Which model is this receiver? Every DBU-1 leaves the factory with the same serial
+  // number, so seeing it is proof of a DBU-1; anything else is a receiver whose serial
+  // has been set, which is the DBU-1a behaviour but also what a re-serialled DBU-1 looks
+  // like, so the model recorded last time is used in preference to guessing. A receiver
+  // that has never been placed stays unknown until the RF module reset settles it below.
+  resolveModel(rec) {
+    if (this.serial === Store.FACTORY_SERIAL) return Store.MODEL_DBU1
+    if (rec?.model && rec.model !== Store.MODEL_UNKNOWN) return rec.model
+    return Store.MODEL_UNKNOWN
+  }
+
+  // Did the receiver actually start using the RF parameters just written to it, or is it
+  // still running its old ones until someone power cycles it? Two signals, used in this
+  // order:
+  //   - the factory serial number means a DBU-1, which never picks up new parameters
+  //     without a power cycle however it answers the reset
+  //   - otherwise the RF module reset acknowledgement: 0xFE means the reset latched them
+  //     (recorded as firmware 1.1 by setRfParameters, the DBU-1a behaviour), while an
+  //     echo of the RF parameters means it did not
+  // A factory-serial receiver that does acknowledge with 0xFE is a disagreement between
+  // the two, and the serial wins: asking for a power cycle that wasn't needed costs one
+  // unplug, while skipping one that was needed leaves the receiver quietly collecting
+  // detections at the wrong bit rate.
+  rfParametersLatched() {
+    const latchedAck = this.fwVersion >= 1.1
+    if (this.serial !== Store.FACTORY_SERIAL) return latchedAck
+    if (latchedAck) {
+      console.log(`DigiBabel port ${this.getPort()}: receiver reports the factory serial ` +
+                  `${Store.serialText(Store.FACTORY_SERIAL)}, so it is a DBU-1, yet it ` +
+                  `acknowledged the RF module reset; still asking for a power cycle`)
+    }
+    return false
+  }
+
+  // Tell the dashboard which receiver this is and whether it needs attention.
+  publishStatus() {
+    this.matron.emit("digibabelStatus", {
+      port: this.getPort(),
+      serial: this.serial == null ? null : Store.serialKey(this.serial),
+      model: this.model,
+      powerCyclePending: !!this.powerCyclePending,
+      conflictPort: this.conflictPort ?? null,
+    })
+  }
+
+  // Re-check whether this receiver is sharing its serial number with another attached
+  // one, after some other port claimed or released that serial. Driven by the
+  // "digibabelClaims" event rather than polled, so a receiver already up to date learns
+  // that it has a twin without anything happening on its own port.
+  refreshConflict(serial) {
+    const store = digibabelStore()
+    if (!store || this.serial == null || !this.dev || serial !== this.serial) return
+    const port = this.getPort()
+    const others = store.portsFor(this.serial).filter(p => String(p) !== String(port))
+    const conflictPort = others.length > 0 ? others[0] : null
+    if (String(conflictPort) === String(this.conflictPort)) return
+    this.conflictPort = conflictPort
+
+    if (conflictPort != null) {
+      console.log(`DigiBabel port ${port}: serial ${Store.serialText(this.serial)} is now ` +
+                  `also reported by port ${conflictPort}; forgetting what was stored for it`)
+      store.forget(this.serial)
+    } else {
+      // Alone on this serial again, so what is known about this receiver can go back in
+      // the store. What it is running is what was written to it, which is what this
+      // instance is holding.
+      console.log(`DigiBabel port ${port}: serial ${Store.serialText(this.serial)} is no ` +
+                  `longer shared; recording this receiver again`)
+      store.noteSeen(this.serial, { model: this.model, port })
+      store.noteWritten(this.serial, this.wantedSettings(), { latched: !this.powerCyclePending })
+    }
+    this.publishStatus()
+  }
+
+  // The configuration this port is asking its receiver for, in the shape the store keeps.
+  wantedSettings() {
+    return { encoding: this.encoding, extended_payload: this.extendedPayload }
+  }
+
+  // Read the serial number back off the receiver by asking for its config again.
+  // Returns the serial it reports, or null when it answers with something that carries
+  // none -- firmware with no read-config support echoes the command back instead.
+  async readReportedSerial() {
+    const payload = await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, READ_CFG_OP_CODE,
+                                                Buffer.from([READ_CFG_PL]), null,
+                                                'read detection settings')
+    if (payload.length !== 6) {
+      console.log(`DigiBabel port ${this.getPort()}: READ_CFG answered ${payload.length} ` +
+                  `byte(s), which carries no serial number`)
+      return null
+    }
+    return this.logReadConfigPayload(payload)
+  }
+
+  // Give this receiver a new serial number ("Set receiver serial number", COMMAND_CODE
+  // 0x10). This is the only way out of the clash two DBU-1s create, since every DBU-1
+  // reports the same factory serial and so cannot be told apart or tracked individually.
+  //
+  // The payload layout is not documented. It is written here as the 4-byte serial number
+  // LSB first -- the same order the receiver reports its own serial in, which is the only
+  // ordering the protocol gives any evidence for -- and that guess is safe to make
+  // because it cannot write a wrong serial number:
+  //   - a command the receiver does not understand is answered 0x83 (invalid command)
+  //     and changes nothing, so a wrong layout is rejected rather than applied
+  //   - nothing is recorded, and this instance keeps its old identity, unless the
+  //     receiver reports the new serial back when its config is read again
+  // So a layout that does not work shows up as a failed button press, not as a permanent
+  // wrong serial on one of a few hundred receivers in the field.
+  //
+  // Returns { serial, latched }: the serial number the receiver reports now, and whether
+  // the write has taken effect. A DBU-1 latches new parameters only on a power cycle, so
+  // `latched: false` is an expected outcome and not an error -- the receiver is flagged
+  // for a power cycle, exactly as a pending RF parameter write is. Throws only when the
+  // receiver did not accept the command at all.
+  async setSerialNumber(newSerial) {
+    const port = this.getPort()
+    if (!Number.isInteger(newSerial) || newSerial < 1 || newSerial > SET_SERIAL_MAX) {
+      throw new Error(`cannot set the serial number on port ${port}: ${newSerial} is not a ` +
+                      `usable DigiBabel serial number`)
+    }
+    if (!this.dev || !this.sp?.isOpen) {
+      throw new Error(`cannot set the serial number on port ${port}: serial port not open`)
+    }
+    // One pending-ack slot per receiver, and this sequence is several commands long.
+    if (this.reconfiguring || this.pendingControlAck) {
+      throw new Error(`cannot set the serial number on port ${port}: a command is already ` +
+                      `in flight on this receiver; try again in a moment`)
+    }
+
+    const oldSerial = this.serial
+    const label = `set receiver serial number to ${Store.serialText(newSerial)}`
+    this.reconfiguring = true
+    try {
+      // Quiet the receiver while it is re-serialled, as every other control sequence does.
+      await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE,
+        Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
+
+      // Any acknowledgement payload is accepted: what one looks like is not documented.
+      // An 0x83 invalid-command reply carries a different command code, so it does not
+      // match this pending acknowledgement and arrives as a timeout -- which is why the
+      // message below has to cover both "said nothing" and "said no". The reply itself is
+      // in the log and in the developer-mode message panel either way.
+      try {
+        const ack = await this.sendControlFrame(CMD_MSG_CODE, SET_SERIAL_CMD_CODE, CMD_OP_CODE,
+                                                buildSetSerialPayload(newSerial), null, label)
+        console.log(`DigiBabel port ${port}: ${label} answered ` +
+                    (ack.length > 0 ? `0x${ack.toString('hex')}` : 'with an empty payload'))
+      } catch (e) {
+        throw new Error(`the receiver did not accept the set-serial-number command ` +
+                        `(${e.message}); look for an invalid-command (0x83) reply in the ` +
+                        `message log. Nothing was changed`)
+      }
+
+      // The receiver has the last word on what its serial number is: whatever it reports
+      // now is what the store gets keyed on.
+      // A read-back that fails leaves the write unconfirmed, which is handled below as
+      // "not latched": the flag goes up and nothing is recorded. Confirming the serial is
+      // the whole point of reading it back, so not getting an answer cannot be waved past.
+      let reported = null
+      try {
+        reported = await this.readReportedSerial()
+      } catch (e) {
+        console.log(`DigiBabel port ${port}: could not read the serial number back after ` +
+                    `${label}: ${e.message}`)
+      }
+      if (reported === newSerial) {
+        this.adoptNewSerial(oldSerial, newSerial)
+        return { serial: newSerial, latched: true }
+      }
+
+      // Still reporting its old serial. The write may be sitting in the receiver waiting
+      // for the power cycle a DBU-1 needs for every other parameter too, or it may have
+      // been ignored; there is no way to tell them apart from here, and both are handled
+      // the same way -- ask for the power cycle and record nothing. If the write did take,
+      // the receiver comes back afterwards reporting the new serial and is handled as a
+      // receiver never seen before, which is correct.
+      //
+      // The flag is deliberately not persisted. Nothing is lost by that: a receiver still
+      // reporting a serial that another attached receiver also reports is detected as a
+      // clash again on the next startup, which raises the same flag for the same reason.
+      console.log(`DigiBabel port ${port}: ${label} was acknowledged, but the receiver still ` +
+                  `reports ${reported == null ? 'no serial number' : Store.serialText(reported)}`)
+      this.powerCyclePending = true
+      this.publishStatus()
+      return { serial: reported, latched: false }
+    } finally {
+      // Put detections back on whether or not the serial number changed, then release the
+      // receiver for other command sequences.
+      try {
+        if (this.dev && this.sp?.isOpen) {
+          await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE,
+            Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
+        }
+      } catch (e) {
+        console.log(`DigiBabel port ${port}: could not re-enable detection forwarding after ` +
+                    `the serial number write: ${e.message}`)
+      }
+      this.reconfiguring = false
+    }
+  }
+
+  // Move this receiver's identity, and what is stored about it, from one serial number to
+  // another, after a set-serial-number write the receiver has confirmed.
+  adoptNewSerial(oldSerial, newSerial) {
+    const store = digibabelStore()
+    const port = this.getPort()
+    // The model does not change with the serial number: a re-serialled DBU-1 is still a
+    // DBU-1, and is exactly the receiver whose model can no longer be read off its serial,
+    // so the model is carried across rather than derived again (resolveModel would see a
+    // serial that is not the factory one and lose it).
+    const model = this.model
+    console.log(`DigiBabel port ${port}: ${model} serial number changed from ` +
+                `${oldSerial == null ? 'unknown' : Store.serialText(oldSerial)} to ` +
+                `${Store.serialText(newSerial)}`)
+    this.serial = newSerial
+    this.conflictPort = null
+    if (!store) {
+      this.publishStatus()
+      return
+    }
+
+    // Hand back the old serial and take the new one. Releasing first lets any receiver
+    // that was clashing with the old serial learn that it no longer is, and record itself
+    // again; this instance ignores that event, since it no longer holds that serial.
+    for (const key of store.release(port)) this.matron.emit("digibabelClaims", parseInt(key, 16))
+    const others = store.claim(newSerial, port)
+    if (others.length > 0) {
+      // Vanishingly unlikely -- randomSerial() avoids every serial the store knows and
+      // every serial a port is reporting -- but treated as any other clash rather than
+      // trusted, since a record that might describe either receiver is worse than none.
+      this.conflictPort = others[0]
+      console.log(`DigiBabel port ${port}: ${Store.serialText(newSerial)} is also reported ` +
+                  `by port ${others.join(', ')}; nothing is stored for either receiver`)
+      store.forget(newSerial)
+      this.matron.emit("digibabelClaims", newSerial)
+    } else {
+      store.noteSeen(newSerial, { model, port })
+      // The serial number write did not touch the RF parameters, so what this receiver is
+      // believed to be running carries across unchanged, power-cycle flag included.
+      store.noteWritten(newSerial, this.wantedSettings(), { latched: !this.powerCyclePending })
+    }
+    this.publishStatus()
+  }
+
+  // "Set serial number" from the dashboard: pick a serial number nothing else is using and
+  // write it to this receiver. Only a receiver whose serial does not identify it should
+  // ever be re-serialled, but that judgement is left to the person pressing the button --
+  // the pop-up says in as many words what it would cost, and the panel colours say which
+  // receivers need it.
+  //
+  // Failures are reported rather than thrown: the caller is a matron event with nowhere
+  // to catch, and a receiver that refused the command is a result too.
+  async setSerialFromDashboard() {
+    const store = digibabelStore()
+    if (!store) return this.reportResult("digibabelSerialResult", "the DigiBabel store is not available")
+    let newSerial
+    try {
+      newSerial = store.randomSerial()
+    } catch (e) {
+      return this.reportResult("digibabelSerialResult",
+                               `could not pick a new serial number: ${e.message}`)
+    }
+    try {
+      const { serial, latched } = await this.setSerialNumber(newSerial)
+      if (latched) {
+        this.reportResult("digibabelSerialResult",
+                          `serial number set to ${Store.serialText(newSerial)}`)
+      } else {
+        this.reportResult("digibabelSerialResult",
+                          `${Store.serialText(newSerial)} was written, but the receiver still ` +
+                          `reports ${serial == null ? 'no serial number' : Store.serialText(serial)}; ` +
+                          `unplug it and plug it back in, then check again`)
+      }
+    } catch (e) {
+      this.reportResult("digibabelSerialResult", e.message)
+    }
+  }
+
+  // Send one hand-written command on behalf of the dashboard's "Send command" pop-up and
+  // report what came back. Any acknowledgement payload is accepted, since finding out what
+  // one looks like is the point. Failures are reported rather than thrown: the caller is a
+  // matron event with nowhere to catch, and an unanswered command is a result too.
+  async sendDeveloperCommand({ command, operation, payload }) {
+    const commandCode = parseHexByte(command)
+    const operationCode = parseHexByte(operation)
+    const payloadBuffer = parseHexPayload(payload)
+    const refuse = (why) => this.reportResult("digibabelCmdResult", `not sent: ${why}`)
+    if (commandCode == null) return refuse(`"${command}" is not a one-byte hex command code`)
+    if (operationCode == null) return refuse(`"${operation}" is not a one-byte hex operation code`)
+    if (payloadBuffer == null) return refuse(`"${payload}" is not a whole number of hex bytes`)
+    if (payloadBuffer.length > SEND_CMD_MAX_PAYLOAD)
+      return refuse(`a ${payloadBuffer.length}-byte payload is longer than the ` +
+                    `${SEND_CMD_MAX_PAYLOAD} bytes this allows`)
+
+    const label = `developer command 0x${hex8(commandCode)}/0x${hex8(operationCode)}`
+    try {
+      const ack = await this.sendControlFrame(CMD_MSG_CODE, commandCode, operationCode,
+                                              payloadBuffer, null, label)
+      this.reportResult("digibabelCmdResult", ack.length > 0
+        ? `${label}: answered 0x${ack.toString('hex')}`
+        : `${label}: answered with an empty payload`)
+    } catch (e) {
+      this.reportResult("digibabelCmdResult", `${label}: ${e.message}`)
+    }
+  }
+
+  // Report the outcome of a developer-mode action back to the pop-up that asked for it,
+  // and to the log, which is where it can still be found tomorrow.
+  reportResult(event, text) {
+    console.log(`DigiBabel port ${this.getPort()}: ${text}`)
+    this.matron.emit(event, { port: this.getPort(), text })
+  }
+
+  // Bring this receiver's RF configuration into line with what its port is configured
+  // for, writing the parameters only when there is reason to think they differ, and
+  // recording the result.
+  //
+  // `fresh` marks the call made while the receiver is coming up, which is the only point
+  // at which an unplug-and-replug can be credited as the power cycle a DBU-1 needs.
+  //
+  // Errors from setRfParameters() are left to propagate: both callers already report a
+  // failed configure as a device error.
+  async configureFromStore({ fresh = false } = {}) {
+    const store = digibabelStore()
+    const port = this.getPort()
+    const wanted = this.wantedSettings()
+    const describe = `${this.encoding} encoding with extended payload ` +
+                     `${this.extendedPayload ? 'enabled' : 'disabled'}`
+
+    // Firmware that does not answer the read-config command leaves us without a serial
+    // number to key a record on, so nothing about this receiver can be remembered:
+    // write the parameters every time, as this module did before the store existed.
+    if (!store || this.serial == null) {
+      await this.setRfParameters()
+      const latched = this.rfParametersLatched()
+      if (this.model === Store.MODEL_UNKNOWN && latched) this.model = Store.MODEL_DBU1A
+      this.conflictPort = null
+      this.powerCyclePending = !latched
+      this.publishStatus()
+      return
+    }
+
+    // A serial number reported by two attached receivers at once cannot identify either
+    // of them, so the record is dropped and not written again until the clash is
+    // resolved -- a record that might describe either receiver is worse than none,
+    // because it would be trusted to skip a reconfigure. See digibabelstore.js.
+    const others = store.claim(this.serial, port)
+    const conflict = others.length > 0
+    if (conflict) {
+      this.conflictPort = others[0]
+      console.log(`DigiBabel port ${port}: serial ${Store.serialText(this.serial)} is also ` +
+                  `reported by port ${others.join(', ')}; these receivers cannot be told ` +
+                  `apart, so nothing is stored for them until one is given a new serial ` +
+                  `number (see setSerialNumber)`)
+      store.forget(this.serial)
+      // Let the other ports on this serial show the clash too.
+      this.matron.emit("digibabelClaims", this.serial)
+    }
+
+    // A receiver that has just been plugged in has been through a power cycle, so
+    // whatever was last written to it is now what it is running. Only a real hotplug
+    // counts: sg-control restarting re-creates this object without the receiver ever
+    // losing power, and crediting that would clear the flag while the receiver was still
+    // running its old configuration.
+    if (fresh && !conflict && store.isHotplug()) store.notePowerCycled(this.serial)
+
+    const rec = conflict ? null : store.get(this.serial)
+    this.model = this.resolveModel(rec)
+
+    // Write only when there is reason to: a receiver that has never been seen, one whose
+    // record was just dropped over a clash, or one running something other than what
+    // this port asks for. Skipping the write otherwise is the point of the store -- it
+    // avoids a needless RF module reset, and avoids asking for a power cycle that is not
+    // needed.
+    if (rec && !conflict && Store.sameConfig(rec.applied, wanted)) {
+      console.log(`DigiBabel port ${port}: ${this.model} ${Store.serialText(this.serial)} ` +
+                  `already runs ${describe}; leaving its RF parameters alone`)
+      store.noteSeen(this.serial, { model: this.model, port })
+      // Clear anything left outstanding: the receiver runs what the port asks for, even
+      // if that is because a setting was changed and then changed back.
+      store.noteMatches(this.serial, wanted)
+      this.conflictPort = null
+      this.powerCyclePending = false
+      this.publishStatus()
+      return
+    }
+
+    await this.setRfParameters()
+
+    // For a receiver not already placed, how it answered the reset settles the model.
+    const latched = this.rfParametersLatched()
+    if (this.model === Store.MODEL_UNKNOWN) {
+      this.model = latched ? Store.MODEL_DBU1A : Store.MODEL_DBU1
+    }
+
+    if (conflict) {
+      // Deliberately not recorded, as above. The flag still goes up, since the
+      // parameters were written and a DBU-1 will not use them until it is power cycled.
+      this.powerCyclePending = !latched
+    } else {
+      store.noteSeen(this.serial, { model: this.model, port })
+      store.noteWritten(this.serial, wanted, { latched })
+      this.powerCyclePending = store.powerCyclePending(this.serial)
+    }
+
+    if (this.powerCyclePending) {
+      console.log(`DigiBabel port ${port}: ${this.model} ${Store.serialText(this.serial)} has ` +
+                  `been given ${describe}, but will not use it until it is unplugged and ` +
+                  `plugged back in`)
+    }
+    this.publishStatus()
+  }
+
   sendInitMessages() {
     // Run startup command sequence and transition device state to running only after all command responses succeed.
     if (!this.sp || !this.sp.isOpen) return
@@ -714,7 +1281,9 @@ class DigiBabel {
         try {
           const cfgPayload = await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, READ_CFG_OP_CODE, Buffer.from([READ_CFG_PL]), null, 'read detection settings')
           if (cfgPayload.length === 6) {
-            this.logReadConfigPayload(cfgPayload)
+            // The serial number is the only thing in this response that identifies the
+            // receiver, and it is what the configuration store is keyed on.
+            this.serial = this.logReadConfigPayload(cfgPayload)
             this.fwVersion = 1
             console.log(`DigiBabel port ${this.getPort()}: READ_CFG returned ${cfgPayload.length} byte(s); treating as firmware v1`)
           } else {
@@ -725,10 +1294,10 @@ class DigiBabel {
         }
         this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
         console.log(`DigiBabel port ${this.getPort()}: firmware version ${this.fwVersion}`)
-        // Apply the configured encoding and extended payload format. This also
-        // resets the RF module, which is what makes the new parameters take effect
-        // (no power cycle needed).
-        await this.setRfParameters()
+        // Bring the encoding and extended payload format into line with what this port
+        // is configured for. Writing them resets the RF module, which is what makes them
+        // take effect on a DBU-1a; a DBU-1 needs a power cycle, so it gets flagged.
+        await this.configureFromStore({ fresh: true })
         // Disable LED blinking to maximize detection rate, as suggested by Lotek.
         await this.sendControlFrame(CMD_MSG_CODE, LED_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([LED_OFF_ACK_PL]), 'LED disable')
         // Re-enable detection forwarding
@@ -938,3 +1507,5 @@ class DigiBabel {
 }
 
 module.exports = DigiBabel
+// The dashboard publishes this above each message panel; see MSG_LOG_COLS.
+module.exports.MSG_LOG_HEADER = MSG_LOG_HEADER

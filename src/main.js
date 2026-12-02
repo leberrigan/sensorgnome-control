@@ -6,6 +6,7 @@ const ACQUISITION = CONFDIR+"/acquisition.json"    // Receiver/sensor configurat
 const PORTMAP     = CONFDIR+"/usb-port-map.txt"    // Default device port mappings
 const TAGDBFILE   = CONFDIR+"/SG_tag_database.sqlite"
 const BURSTDBFILE = CONFDIR+"/bursts.json"
+const DIGIBABELS  = CONFDIR+"/digibabel.json"      // What each DigiBabel receiver is set to
 const BURSTFINDER = "/opt/sensorgnome/burstfinder" // Location of burstfinder executable (.py)
 const CELLCONFIG  = CONFDIR+"/cellular.json"
 const FEEDCONFIG  = CONFDIR+"/feed.json"           // Serial output feed
@@ -78,6 +79,10 @@ USBAudio      = require("./usbaudio.js");
 RTLSDR        = require("./rtlsdr.js");
 GR_SDR        = require("./gr-sdr.js");
 CornellTagXCVR= require("./cornelltagxcvr.js");
+// Remembers what RF configuration each DigiBabel receiver was last given, keyed by its
+// serial number. Must exist before any receiver is brought up: digibabel.js looks it up
+// here by name, the same way it reaches Acquisition.
+DigiBabelStore= new (require('./digibabelstore.js'))(TheMatron, DIGIBABELS)
 DigiBabel     = require("./digibabel.js")
 NanoBabel     = require("./nanobabel.js")
 LotekProbe    = require("./lotekprobe.js");

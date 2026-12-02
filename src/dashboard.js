@@ -22,12 +22,43 @@ const ts_dir = "/data/ts"
 
 const LotekFreqs = [ 166.380, 150.100, 151.500 ]
 
-// DigiBabel developer-mode protocol log: how many lines to keep in each of the
-// digibabel/messages/sent and .../received panels, and how long to batch publishes for.
-// The two panels are kept line-for-line in step (see handle_digibabelMsg), so this is a
-// cap on rows in the combined view, not on messages per direction.
+// DigiBabel developer-mode protocol log: how many lines to keep per receiver, and how
+// long to batch publishes for. Sent and received frames share one list per receiver, so
+// this is a cap on rows in that receiver's panel, not on messages per direction.
 const DIGIBABEL_MSG_LIMIT = 1000
 const DIGIBABEL_MSG_FLUSH_MS = 500
+
+// Where each receiver's own log of frames is published: digibabel/msglog/<port>. Kept out
+// of the digibabel/messages subtree because that path holds the panel widget array itself
+// (see updateDigibabelPanels), and a store node cannot be both an array and a parent.
+const DIGIBABEL_MSG_PATH = 'digibabel/msglog'
+
+// The column header published above each receiver's panel, generated from the same column
+// spec as the lines themselves so the two cannot drift apart. Required lazily: main.js
+// builds the dashboard before it loads digibabel.js, and this is not needed until the
+// panels are first built, from start() onwards.
+function digibabelMsgHeader() {
+    return require('./digibabel.js').MSG_LOG_HEADER
+}
+
+// The factory serial number, in the form digibabel.js publishes it (upper-case hex, no
+// "0x" prefix). Read out of the store module rather than written out again here, so there
+// stays one copy of it. Required lazily for the same reason as the header above.
+function digibabelFactorySerialKey() {
+    const Store = require('./digibabelstore.js')
+    return Store.serialKey(Store.FACTORY_SERIAL)
+}
+
+// The operation-code choices offered by the developer-mode "Send command" pop-up, and
+// what they are called. The value sent to the server is the choice, not the label.
+const DIGIBABEL_CMD_OPS = ["0x00", "0x01"]
+const DIGIBABEL_CMD_OP_LABELS = ["0x00 Write", "0x01 Read"]
+
+// Developer-mode view of the DigiBabel config store (/etc/sensorgnome/digibabel.json),
+// published as the pretty-printed JSON text of the file's own object so a developer can
+// read it straight off the dashboard instead of shelling in. Published empty while
+// developer mode is off, so a browser left open does not keep showing stale records.
+const KNOWN_DEVICES_KEY = 'developer/known_devices'
 
 // Maps dBm to a human-readable quality label; poor/good are the dBm boundary values.
 function signalQuality(dbm, poor, good) {
@@ -55,12 +86,18 @@ function signalColor(dbm, min, max) {
 // Port colour matching usb-port-map.vue's portFill logic.
 const COLOR_FSK_25 = '#7C3AED'  // 434 MHz FSK (CTT-encoding receivers)
 const COLOR_FSK_100 = '#C552EF'  // 434 MHz FSK (Lotek-encoding receivers)
-const COLOR_FSK_XXX = '#ef5252'  // 434 MHz FSK (unknown encoding receivers)
+// Red: a 434 MHz FSK receiver that is not known to be running what it was asked for --
+// either its encoding could not be resolved, or (DigiBabel) it is holding a configuration
+// it will not use until it is power cycled, or it shares a serial number with another
+// attached receiver. One colour for all three because they mean the same thing to whoever
+// is looking at the port: do not trust this receiver's settings yet.
+const COLOR_FSK_XXX = '#ef5252'
 const COLOR_PPM_166 = '#0D9488'  // 166.380 MHz Lotek PPM
 const COLOR_PPM_150 = '#0d9447'  // 150.100 MHz Lotek PPM
 const COLOR_PPM_151 = '#14940d'  // 151.500 MHz Lotek PPM
 const COLOR_PPM_XXX = '#6e940d'  // Other PPM Frequency
 const COLOR_OTHER   = '#6B7280' // Other
+const COLOR_SERIAL_OK = '#10B981' // A serial number that identifies one receiver
 
 // Colour for a device's port number. `encoding` is only consulted for DigiBabel,
 // whose colour follows its configured encoding rather than its (fixed) frequency.
@@ -140,7 +177,7 @@ class Dashboard {
             'sysmonitorData', 'powerStatus', 'powerGraphs', 'powerMitigation',
             'netHotspotState', 'netWifiConfig', 'portmapFile', 'tagDBInfo', 'motusRecv',
             'motusUploadResult', 'netDefaultGw', 'netDNS', 'lotekFreq', 'netCellState', 'netCellReason', "netScanStatus",
-            'netCellInfo', 'netCellConfig', 'cttRadioVersion', 'digibabelRadioVersion', 'digibabelMsg', 'nanobabelIdentified', 'vahRate', 'vahFrames', 'devState',
+            'netCellInfo', 'netCellConfig', 'cttRadioVersion', 'digibabelRadioVersion', 'digibabelStatus', 'digibabelMsg', 'digibabelCmdResult', 'digibabelSerialResult', 'nanobabelIdentified', 'vahRate', 'vahFrames', 'devState',
             'rtlInfo', 'acquisition', 'gotBurst','airspyInfo',
             "enpi_light_status", "enpi_air_status", "enpi_light_toggle", "enpi_air_toggle","enpi_air_gotData","enpi_light_gotData",
             'enpi_status', 'enpi_sample_rate','enpi_sample_schedule','enpi_aws_buket_name', 'enpi_upload_status',
@@ -156,7 +193,7 @@ class Dashboard {
             'dash_software_enable', 'dash_software_check', 'dash_software_upgrade',
             'dash_allow_shutdown', 'dash_software_shutdown', 'dash_software_restart',
             'dash_disable_uploads', 'dash_developer_mode',
-            'dash_digibabel_msg_ignore_tags',
+            'dash_digibabel_ignore_tags', 'digibabelStore',
             'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
@@ -205,11 +242,20 @@ class Dashboard {
         // device connection/mode/gain log
         this.devices_log = []
 
-        // DigiBabel protocol message log (developer mode only), one row per frame.
-        // Not persisted: it is a live view, and both panels start empty on restart anyway.
-        this.digibabel_msgs = { sent: [], received: [] }
+        // DigiBabel protocol message log (developer mode only), one row per frame, keyed
+        // by the port the frame travelled over: sent and received frames share a single
+        // time-ordered list per receiver, which is what makes a request/response exchange
+        // readable. Not persisted; it is a live view and starts empty on restart anyway.
+        this.digibabel_msgs = {}              // port -> [line, ...]
+        this.digibabel_msgs_dirty = new Set() // ports whose text is waiting to be published
         this.digibabel_msgs_timer = null
         this.digibabel_ignore_tags = true
+        // What the developer-mode "Send command" pop-up has been filled in with, per port.
+        // The three fields and the send button are separate widgets, so the typed values
+        // have to be held somewhere between the last field losing focus and the button
+        // being pressed. Everything from one browser arrives over one socket in the order
+        // it happened, so a value typed and then sent straight away is the one that goes.
+        this.digibabel_cmd = {}   // port -> {command, operation, payload}
 
         // time-series
         this.ts = {}
@@ -274,10 +320,9 @@ class Dashboard {
         FlexDash.set('df_tags', this.df_tags)
         FlexDash.set('df_log', "")
         FlexDash.set('devices_log', "")
-        FlexDash.set('digibabel/messages/sent', "")
-        FlexDash.set('digibabel/messages/received', "")
-        FlexDash.set('digibabel/messages/ignore_tags', this.digibabel_ignore_tags)
-        this.updateDigibabelExists()
+        FlexDash.set('digibabel/ignore_tags', this.digibabel_ignore_tags)
+        FlexDash.set(KNOWN_DEVICES_KEY, "")
+        this.updateDigibabelPanels()
         FlexDash.set('rtl_sdr_gain', {})
         FlexDash.set('airspy_gain', {})
         FlexDash.set('lotek_show_pulses', "on")
@@ -363,6 +408,20 @@ class Dashboard {
             static: {},
             dynamic: { label: `devices/${port}/mode` },
         })
+
+        // Row 3, DigiBabel only: anything the receiver needs a person to do. Normally
+        // published as an empty string, which renders as nothing; it only appears when
+        // the receiver is waiting on a power cycle or shares its serial number with
+        // another one. A full-width label, so it reads as a sentence and pushes nothing
+        // else off the 6-column row.
+        if (isDigiBabel) {
+            innerWidgets.push({
+                kind: "Label", cols: 6,
+                static: { justify: "left", size: "85%" },
+                dynamic: { label: `devices/${port}/digibabel_status`,
+                           color: `devices/${port}/digibabel_status_color` },
+            })
+        }
 
         // Config controls (toggles/dropdowns) are collected here and shown in a "Config"
         // pop-up button rather than laid out directly in the device panel.
@@ -740,7 +799,7 @@ class Dashboard {
     handle_setParamError(info) { } // FlexDash.set('param', info) } // {param, error}
     handle_devAdded(info) {
         const port = info.attr.port
-        this.updateDigibabelExists()
+        this.updateDigibabelPanels()
         FlexDash.set(`devices/${port}`, this.genDevInfo(info))
         FlexDash.set(`devices/${port}/state`, info.state || 'init')
         // Determine actual mode from plan.pulseFinder + per-port override, mirroring getSensor.
@@ -815,6 +874,13 @@ class Dashboard {
                 // DigiBabel RF settings are per receiver, so these are per-port too
                 dbRate:    (v) => this.handle_dash_digibabel_bitrate(port, v),
                 dbPayload: (v) => this.handle_dash_digibabel_payload(port, v),
+                // Developer-mode pop-ups on this receiver's message panel: the three
+                // "Send command" fields, its send button, and "Set serial number"
+                dbCmd:        (v) => this.handle_dash_digibabel_cmd(port, v),
+                dbCmdOp:      (v) => this.handle_dash_digibabel_cmd_op(port, v),
+                dbCmdPayload: (v) => this.handle_dash_digibabel_cmd_payload(port, v),
+                dbCmdSend:    ()  => this.handle_dash_digibabel_cmd_send(port),
+                dbSetSerial:  ()  => this.handle_dash_digibabel_set_serial(port),
             }
             this._devHandlers[port] = h
             this.matron.on(`dash_dev_freq/${port}`, h.freq)
@@ -823,13 +889,18 @@ class Dashboard {
             this.matron.on(`dash_device_reset/${port}`, h.reset)
             this.matron.on(`dash_digibabel_bitrate/${port}`, h.dbRate)
             this.matron.on(`dash_digibabel_payload/${port}`, h.dbPayload)
+            this.matron.on(`dash_digibabel_cmd/${port}`, h.dbCmd)
+            this.matron.on(`dash_digibabel_cmd_op/${port}`, h.dbCmdOp)
+            this.matron.on(`dash_digibabel_cmd_payload/${port}`, h.dbCmdPayload)
+            this.matron.on(`dash_digibabel_cmd_send/${port}`, h.dbCmdSend)
+            this.matron.on(`dash_digibabel_set_serial/${port}`, h.dbSetSerial)
         }
         this.rebuildDevicePanelWidgets()
     }
     handle_devRemoved(info) {
         const port = info.attr.port
         this.devicesLogPush(`Port ${port}: disconnected`)
-        this.updateDigibabelExists()
+        this.updateDigibabelPanels()
 
         // If this removal is unexpected (not triggered by our toggle cycle), clear any
         // mode override so the device restarts in its default pipeline mode. This breaks
@@ -842,6 +913,10 @@ class Dashboard {
             delete Acquisition.devModeOverrides[port]
         }
 
+        // Drop what was known about a DigiBabel on this port; the next one plugged in
+        // here reports its own identity and state during init.
+        if (this._digibabelStatus) delete this._digibabelStatus[port]
+        delete this.digibabel_cmd[port]
         FlexDash.unset(`devices/${port}`)
         FlexDash.set(`radios`, this.updateNumRadios())
         this.tsRemoveDevice(info)
@@ -853,6 +928,11 @@ class Dashboard {
             this.matron.off(`dash_device_reset/${port}`, this._devHandlers[port].reset)
             this.matron.off(`dash_digibabel_bitrate/${port}`, this._devHandlers[port].dbRate)
             this.matron.off(`dash_digibabel_payload/${port}`, this._devHandlers[port].dbPayload)
+            this.matron.off(`dash_digibabel_cmd/${port}`, this._devHandlers[port].dbCmd)
+            this.matron.off(`dash_digibabel_cmd_op/${port}`, this._devHandlers[port].dbCmdOp)
+            this.matron.off(`dash_digibabel_cmd_payload/${port}`, this._devHandlers[port].dbCmdPayload)
+            this.matron.off(`dash_digibabel_cmd_send/${port}`, this._devHandlers[port].dbCmdSend)
+            this.matron.off(`dash_digibabel_set_serial/${port}`, this._devHandlers[port].dbSetSerial)
             delete this._devHandlers[port]
         }
         this.rebuildDevicePanelWidgets()
@@ -865,56 +945,275 @@ class Dashboard {
         FlexDash.set(`devices/${info.port}/type`, 'DigiBabel-' + v + l)
     }
     // Developer-mode DigiBabel protocol log. digibabel.js only emits these events while
-    // Acquisition.developer_mode is set, so there is nothing to gate here.
-    //
-    // Every message takes up the same row in BOTH panels: the direction it arrived on gets
-    // the text, the other gets a blank line. The two panels therefore always hold the same
-    // number of lines, so they scroll together and read as one time-ordered table when
-    // placed side by side.
+    // Acquisition.developer_mode is set, so there is nothing to gate here. Each frame is
+    // filed under the port it travelled over, so a station with several receivers gets one
+    // panel per receiver instead of one interleaved stream (see updateDigibabelPanels).
     //
     // Publishing is coalesced: a busy receiver can produce a frame per detection, and each
     // publish re-joins up to DIGIBABEL_MSG_LIMIT lines and pushes the whole string over
     // socket.io. Batching on a short timer keeps that off the hot path while still looking
-    // live in the browser.
+    // live in the browser. Only the ports that actually saw a frame are republished.
     handle_digibabelMsg(msg) {
         // Detections can arrive many times a second and drown out the control traffic the
-        // panel is really there to show, so they can be filtered out. Dropping the message
-        // outright, rather than blanking its row, keeps the two panels in step.
+        // panel is really there to show, so they can be filtered out.
         if (msg?.isTag && this.digibabel_ignore_tags) return
-        const dir = msg?.direction === 'sent' ? 'sent' : 'received'
-        const other = dir === 'sent' ? 'received' : 'sent'
-        this.digibabel_msgs[dir].push(msg?.line ?? '')
-        this.digibabel_msgs[other].push('')
-        for (const log of Object.values(this.digibabel_msgs))
-            if (log.length > DIGIBABEL_MSG_LIMIT) log.splice(0, log.length - DIGIBABEL_MSG_LIMIT)
+        const port = String(msg?.port ?? '0')
+        const lines = (this.digibabel_msgs[port] ||= [])
+        lines.push(msg?.line ?? '')
+        if (lines.length > DIGIBABEL_MSG_LIMIT)
+            lines.splice(0, lines.length - DIGIBABEL_MSG_LIMIT)
+        this.digibabel_msgs_dirty.add(port)
         if (!this.digibabel_msgs_timer) {
             this.digibabel_msgs_timer = setTimeout(() => {
                 this.digibabel_msgs_timer = null
-                // Both panels change on every message, so both are always republished.
-                for (const d of ['sent', 'received'])
-                    FlexDash.set(`digibabel/messages/${d}`, this.digibabel_msgs[d].join('\n'))
+                for (const p of this.digibabel_msgs_dirty) this.publishDigibabelMsgs(p)
+                this.digibabel_msgs_dirty.clear()
             }, DIGIBABEL_MSG_FLUSH_MS)
         }
     }
 
-    // Toggle: filter tag detections out of the received panel. A live view filter only —
-    // detections are still logged and uploaded as usual, and lines already in the panel are
-    // left alone, so this takes effect from the next frame on.
-    handle_dash_digibabel_msg_ignore_tags(value) {
-        this.digibabel_ignore_tags = value
-        FlexDash.set('digibabel/messages/ignore_tags', this.digibabel_ignore_tags)
+    // Publish one receiver's accumulated frame log. Also called when the panels are built,
+    // so that a newly created panel binds to a string rather than to nothing.
+    publishDigibabelMsgs(port) {
+        FlexDash.set(`${DIGIBABEL_MSG_PATH}/${port}`,
+            (this.digibabel_msgs[port] || []).join('\n'))
     }
 
-    // Publish whether any DigiBabel is currently plugged in, so the dashboard can hide the
-    // DigiBabel panel when it is irrelevant. Keys off attr.radio rather than attr.type:
-    // DigiBabels and NanoBabels share a USB VID:PID and both arrive typed "DigiBabel", and
-    // it is lotekprobe that re-stamps the NanoBabels (hence the call from
-    // handle_nanobabelIdentified below). Recomputed from scratch on every device change,
-    // so it cannot drift out of step with HubMan.
-    updateDigibabelExists() {
-        const exists = Object.values(HubMan.devs || {})
-            .some(d => d?.attr?.radio === 'DigiBabel')
-        FlexDash.set('digibabel/exists', exists)
+    // Developer-mode view of the DigiBabel config store. Republished whenever the store
+    // changes (digibabelStore), when developer mode is switched, and when the acquisition
+    // config is (re)broadcast, which is what primes it at startup.
+    handle_digibabelStore() { this.publishKnownDevices() }
+
+    // Publish the store exactly as it would be written to disk, pretty-printed. Reached as
+    // a bare global, the way digibabel.js reaches it: main.js builds the dashboard before
+    // the store, so at dashboard-construction time it genuinely is not there yet.
+    publishKnownDevices() {
+        const store = typeof DigiBabelStore !== 'undefined' ? DigiBabelStore : null
+        // Off, or nothing to show: publish empty rather than leaving the last value in a
+        // browser that is still open.
+        if (!store || !Acquisition?.developer_mode) {
+            FlexDash.set(KNOWN_DEVICES_KEY, "")
+            return
+        }
+        let text
+        try {
+            text = JSON.stringify(store.snapshot(), null, 2)
+        } catch (e) {
+            // A developer view is never worth taking the dashboard down for.
+            text = `error reading the DigiBabel store: ${e.message}`
+        }
+        FlexDash.set(KNOWN_DEVICES_KEY, text)
+    }
+
+    // Toggle: filter tag detections out of the message panels. A live view filter only —
+    // detections are still logged and uploaded as usual, and lines already in a panel are
+    // left alone, so this takes effect from the next frame on.
+    handle_dash_digibabel_ignore_tags(value) {
+        this.digibabel_ignore_tags = !!value
+        FlexDash.set('digibabel/ignore_tags', this.digibabel_ignore_tags)
+    }
+
+    // ===== DigiBabel serial numbers, per receiver
+    // A DigiBabel's serial number is the only thing tying a receiver to the settings the
+    // station remembers for it, so whether it actually identifies that receiver is worth
+    // showing on its panel. Three ways it can fail to:
+    //   factory -- every DBU-1 leaves the factory reporting 0x10B20749 and most never get
+    //              a different one, so a receiver still reporting it cannot be told apart
+    //              from any other DBU-1
+    //   shared  -- another attached receiver reports the same serial, so neither one's
+    //              settings can be tracked (digibabelStatusText spells this one out under
+    //              the device panel)
+    //   unknown -- the receiver has not answered with its serial number yet
+    // The factory serial is checked before the clash because two DBU-1s are both at once,
+    // and it is the factory serial that explains how they got there.
+    digibabelSerialState(port) {
+        const st = this._digibabelStatus?.[port]
+        if (!st || st.serial == null) return 'unknown'
+        if (st.serial === digibabelFactorySerialKey()) return 'factory'
+        if (st.conflictPort != null) return 'shared'
+        return 'unique'
+    }
+
+    // Publish one receiver's serial number for its message panel: the number itself, the
+    // colour that says whether it identifies this receiver, and the wording the "Set
+    // serial number" pop-up opens with. Published under devices/<port>, so handle_devRemoved
+    // takes it away with the receiver.
+    publishDigibabelSerial(port) {
+        const st = this._digibabelStatus?.[port]
+        const state = this.digibabelSerialState(port)
+        const unique = state === 'unique'
+        FlexDash.set(`devices/${port}/digibabel_serial`, st?.serial ? `0x${st.serial}` : "unknown")
+        FlexDash.set(`devices/${port}/digibabel_serial_color`,
+            unique ? COLOR_SERIAL_OK : state === 'unknown' ? COLOR_OTHER : COLOR_FSK_XXX)
+        // Deliberately shouty while the serial is unique: rewriting it throws away the one
+        // thing connecting this receiver to its stored settings, and cannot be undone.
+        FlexDash.set(`devices/${port}/digibabel_serial_advice`, unique
+            ? "DO NOT CHANGE THE SERIAL NUMBER! IT'S UNIQUE!!!! Unless you know what you're doing."
+            : "Click this button to set the serial number.")
+        // null leaves the label in the dashboard's own text colour
+        FlexDash.set(`devices/${port}/digibabel_serial_advice_color`, unique ? COLOR_FSK_XXX : null)
+    }
+
+    // The "Set serial number" pop-up for one receiver: what changing its serial number
+    // would mean, the button that does it, and what happened the last time that button
+    // was pressed. The wording is bound rather than baked in, because it depends on what
+    // the receiver turned out to be (see publishDigibabelSerial).
+    digibabelSerialPopup(port) {
+        return {
+            kind: "PopupButton", cols: 2,
+            static: { title: "Set serial number", color: "grey-darken-1", widgets: [
+                { kind: "Label", cols: 6,
+                  static: { justify: "left", weight: "500", size: "110%" },
+                  dynamic: { label: `devices/${port}/digibabel_serial_advice`,
+                             color: `devices/${port}/digibabel_serial_advice_color` } },
+                { kind: "PushButton", cols: 6,
+                  static: { title: "Set serial number", color: "red-darken-2", output_value: port },
+                  output: `digibabel_set_serial/${port}` },
+                { kind: "Label", cols: 6,
+                  static: { justify: "left", size: "90%", color: "grey-darken-1" },
+                  dynamic: { label: `devices/${port}/digibabel_serial_result` } },
+            ]},
+        }
+    }
+
+    // The "Send command" pop-up for one receiver: a command code, an operation code, an
+    // optional payload, and a button that sends exactly that. A protocol discovery tool --
+    // it is how the set-serial-number command's wire format is meant to be captured (see
+    // the TODO on setSerialNumber in digibabel.js) -- so it does not restrict what it will
+    // send. Both the frame it sends and whatever comes back appear in the log below it;
+    // the result line is for what never reaches the wire, like a timeout or a typo.
+    digibabelCommandPopup(port) {
+        return {
+            kind: "PopupButton", cols: 2,
+            static: { title: "Send command", color: "grey-darken-1", widgets: [
+                { kind: "TextField", cols: 2, title: "Command (1 byte)",
+                  static: { align: "left", color: "grey-lighten-3" },
+                  dynamic: { text: `devices/${port}/digibabel_cmd` },
+                  output: `digibabel_cmd/${port}` },
+                { kind: "DropdownSelect", cols: 2, title: "Operation",
+                  static: { choices: DIGIBABEL_CMD_OPS, labels: DIGIBABEL_CMD_OP_LABELS,
+                            color: "white" },
+                  dynamic: { value: `devices/${port}/digibabel_cmd_op` },
+                  output: `digibabel_cmd_op/${port}` },
+                { kind: "TextField", cols: 2, title: "Payload (optional, up to 10 bytes)",
+                  static: { align: "left", color: "grey-lighten-3" },
+                  dynamic: { text: `devices/${port}/digibabel_cmd_payload` },
+                  output: `digibabel_cmd_payload/${port}` },
+                { kind: "PushButton", cols: 6,
+                  static: { title: "send", output_value: port },
+                  output: `digibabel_cmd_send/${port}` },
+                { kind: "Label", cols: 6,
+                  static: { justify: "left", size: "90%" },
+                  dynamic: { label: `devices/${port}/digibabel_cmd_result` } },
+            ]},
+        }
+    }
+
+    // Start a port's "Send command" fields off empty, and its two result lines too, so
+    // every widget on a new card binds to a value rather than to nothing.
+    initDigibabelCmd(port) {
+        this.digibabel_cmd[port] = { command: "", operation: DIGIBABEL_CMD_OPS[0], payload: "" }
+        FlexDash.set(`devices/${port}/digibabel_cmd`, "")
+        FlexDash.set(`devices/${port}/digibabel_cmd_op`, DIGIBABEL_CMD_OPS[0])
+        FlexDash.set(`devices/${port}/digibabel_cmd_payload`, "")
+        FlexDash.set(`devices/${port}/digibabel_cmd_result`, "")
+        FlexDash.set(`devices/${port}/digibabel_serial_result`, "")
+    }
+
+    // The fields of the "Send command" pop-up. A text field reports what is in it when it
+    // loses focus or on Enter, so each of these is remembered here and only the press of
+    // "send" sends anything.
+    handle_dash_digibabel_cmd(port, v) { this.setDigibabelCmd(port, 'command', v) }
+    handle_dash_digibabel_cmd_op(port, v) { this.setDigibabelCmd(port, 'operation', v) }
+    handle_dash_digibabel_cmd_payload(port, v) { this.setDigibabelCmd(port, 'payload', v) }
+
+    setDigibabelCmd(port, key, value) {
+        if (!this.digibabel_cmd[port]) this.initDigibabelCmd(port)
+        this.digibabel_cmd[port][key] = String(value ?? "")
+        // Echo it back, so the field shows what is actually held for the next "send"
+        const path = { command: 'digibabel_cmd', operation: 'digibabel_cmd_op',
+                       payload: 'digibabel_cmd_payload' }[key]
+        FlexDash.set(`devices/${port}/${path}`, this.digibabel_cmd[port][key])
+    }
+
+    // Hand the command to the receiver on this port. Addressed by port rather than called
+    // directly: the dashboard holds no reference to the DigiBabel instances, and only the
+    // instance owning that serial port can write to it.
+    handle_dash_digibabel_cmd_send(port) {
+        const cmd = this.digibabel_cmd[port] || {}
+        FlexDash.set(`devices/${port}/digibabel_cmd_result`, "sending...")
+        this.matron.emit("digibabelSendCommand", { port, ...cmd })
+    }
+
+    handle_dash_digibabel_set_serial(port) {
+        FlexDash.set(`devices/${port}/digibabel_serial_result`, "setting...")
+        this.matron.emit("digibabelSetSerial", { port })
+    }
+
+    // What came of it, published where the pop-up that asked shows it.
+    handle_digibabelCmdResult(info) {
+        if (info?.port == null) return
+        FlexDash.set(`devices/${info.port}/digibabel_cmd_result`, info.text ?? "")
+    }
+
+    handle_digibabelSerialResult(info) {
+        if (info?.port == null) return
+        FlexDash.set(`devices/${info.port}/digibabel_serial_result`, info.text ?? "")
+    }
+
+    // Publish the developer-mode message panels: one card per attached DigiBabel, holding
+    // the fixed column header and that receiver's own frame log. Also publishes whether
+    // there is any DigiBabel at all, so the dashboard can hide the whole thing when it is
+    // irrelevant — both answers come off the same set of receivers.
+    //
+    // Keys off attr.radio rather than attr.type: DigiBabels and NanoBabels share a USB
+    // VID:PID and both arrive typed "DigiBabel", and it is lotekprobe that re-stamps the
+    // NanoBabels (hence the call from handle_nanobabelIdentified below). Recomputed from
+    // scratch on every device change, so it cannot drift out of step with HubMan.
+    //
+    // cols is 6 because that is the full width of DynamicPanel's internal grid, which is
+    // fixed at six columns whatever the enclosing widget is. The per-port card is itself a
+    // DynamicPanel rather than a Panel: Panel resolves widget *ids* out of the dashboard
+    // config, so it cannot wrap widgets that only exist as objects published from here.
+    //
+    // Each card carries, above the log: which receiver this is (its serial number), the
+    // way out of a serial number that does not identify it, and a way to send it a
+    // hand-written command. The last two are pop-ups so that neither sits one stray click
+    // away -- both write to the receiver, and one of them permanently.
+    updateDigibabelPanels() {
+        const ports = Object.keys(HubMan.devs || {})
+            .filter(p => HubMan.devs[p]?.attr?.radio === 'DigiBabel')
+            .sort((a, b) => parseInt(a) - parseInt(b))
+        FlexDash.set('digibabel/exists', ports.length > 0)
+
+        const header = digibabelMsgHeader()
+        const widgets = []
+        for (const port of ports) {
+            // Make sure everything the card binds to exists before the widgets do.
+            this.publishDigibabelMsgs(port)
+            this.publishDigibabelSerial(port)
+            if (!this.digibabel_cmd[port]) this.initDigibabelCmd(port)
+            widgets.push({
+                kind: "DynamicPanel", cols: 6, title: `Port ${port}`,
+                static: { card: true, widgets: [
+                    // Which receiver this is. Only the colour says whether that number
+                    // can be trusted to identify it; the pop-up beside it says what to do
+                    // when it cannot. Zoomed down because a serial number is ten
+                    // characters wide in a third of a card.
+                    { kind: "Stat", cols: 2, title: "Serial number",
+                      static: { zoom: 0.8 },
+                      dynamic: { value: `devices/${port}/digibabel_serial`,
+                                 color: `devices/${port}/digibabel_serial_color` } },
+                    this.digibabelSerialPopup(port),
+                    this.digibabelCommandPopup(port),
+                    { kind: "TextView", cols: 6,
+                      static: { title: "", text: header, autoscroll: false } },
+                    { kind: "TextView", cols: 6, static: { title: "" },
+                      dynamic: { text: `${DIGIBABEL_MSG_PATH}/${port}` } },
+                ]},
+            })
+        }
+        FlexDash.set('digibabel/messages', widgets)
     }
 
     handle_nanobabelIdentified(info) {
@@ -926,7 +1225,7 @@ class Dashboard {
         FlexDash.set(`devices/${port}/mode`, devModeLabel('NanoBabel'))
         // attr.radio is now "NanoBabel" — refresh the radio counter
         FlexDash.set(`radios`, this.updateNumRadios())
-        this.updateDigibabelExists()
+        this.updateDigibabelPanels()
         // devAdded ran tsAddDevice before the probe completed, so it created a CTT-style
         // time series (because attr.radio was still "DigiBabel"). Recreate it correctly.
         const dev = HubMan.devs[port]
@@ -981,6 +1280,8 @@ class Dashboard {
         FlexDash.set('software/disable_uploads', !!config.disable_uploads)
         // sync the "Developer mode" toggle, same reasoning as disable_uploads above
         FlexDash.set('software/developer_mode', !!config.developer_mode)
+        // the developer-mode store view is gated on the flag that was just published
+        this.publishKnownDevices()
         // sync the DigiBabel RF settings toggles in the device panels' Config pop-ups
         this.syncDigiBabelAll()
     }
@@ -1001,8 +1302,18 @@ class Dashboard {
             cfg.encoding === DIGIBABEL_ENCODING_100 ? DIGIBABEL_BITRATE_100
                                                       : DIGIBABEL_BITRATE_25)
         FlexDash.set(`devices/${port}/mode`, devModeLabel(type, cfg.encoding))
+        // Anything needing attention (see digibabelStatusText) wins the colour: what the
+        // port is configured for is not what the receiver is running, so colouring it by
+        // the configured encoding would be a lie.
+        const status = this.digibabelStatusText(port, cfg)
+        FlexDash.set(`devices/${port}/digibabel_status`, status ?? "")
+        FlexDash.set(`devices/${port}/digibabel_status_color`, status ? COLOR_FSK_XXX : null)
         // DigiBabel is fixed at 434 MHz, so only the encoding moves the colour
-        FlexDash.set(`devices/${port}/color`, devPortColor(type, 434, cfg.encoding))
+        FlexDash.set(`devices/${port}/color`,
+            status ? COLOR_FSK_XXX : devPortColor(type, 434, cfg.encoding))
+        // Same source (this._digibabelStatus), so the message panel's serial number moves
+        // in step with the device panel's status line.
+        this.publishDigibabelSerial(port)
     }
 
     // Refresh every attached DigiBabel; one of them may have changed, or the
@@ -1012,6 +1323,40 @@ class Dashboard {
             if ((dev?.attr?.type || '').toLowerCase().startsWith('digibabel'))
                 this.syncDigiBabelPort(port)
         }
+    }
+
+    // What digibabel.js has established about one receiver: which one it is, and whether
+    // it needs a person to do something. Held here rather than published straight out, so
+    // that syncDigiBabelPort stays the single place that decides a DigiBabel port's colour
+    // and status line -- an "acquisition" event re-publishes both, and would otherwise
+    // paint over them.
+    handle_digibabelStatus(info) {
+        const port = info?.port
+        if (port == null) return
+        if (!this._digibabelStatus) this._digibabelStatus = {}
+        this._digibabelStatus[port] = info
+        this.syncDigiBabelPort(port)
+    }
+
+    // The sentence shown under a DigiBabel panel, or null when the receiver has nothing
+    // to report. Both cases it covers need a person standing at the receiver, so the
+    // wording says what to do rather than what happened.
+    digibabelStatusText(port, cfg) {
+        const st = this._digibabelStatus?.[port]
+        if (!st) return null
+        const rate = cfg?.encoding === DIGIBABEL_ENCODING_100 ? DIGIBABEL_BITRATE_100
+                                                              : DIGIBABEL_BITRATE_25
+        const parts = []
+        if (st.powerCyclePending) {
+            parts.push(`Unplug this receiver and plug it back in to switch it to ${rate}`)
+        }
+        if (st.conflictPort != null) {
+            // Two receivers reporting one serial number cannot be told apart, so neither
+            // one's settings can be remembered until one of them is given a new serial.
+            parts.push(`Serial number ${st.serial} is shared with port ${st.conflictPort}, ` +
+                       `so this receiver's settings cannot be tracked`)
+        }
+        return parts.length > 0 ? parts.join('. ') + '.' : null
     }
 
     handle_dash_digibabel_bitrate(port, v) {
@@ -2091,6 +2436,9 @@ class Dashboard {
         // Re-publish unconditionally, even when Acquisition.update() saw no change, so the
         // switch snaps back to the real state instead of sitting where the click left it.
         FlexDash.set('software/developer_mode', enabled)
+        // Switching developer mode on is the moment the view becomes visible, and switching
+        // it off is the moment it must be cleared.
+        this.publishKnownDevices()
     }
 
     // toggle to enable/disable all the software update functionality

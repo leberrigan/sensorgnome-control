@@ -3116,7 +3116,8 @@
       "rows": 4,
       "cols": 3,
       "static": {
-        "title": "Unique Tags"
+        "title": "Unique Tags",
+        "sort": "true"
       },
       "dynamic": {
         "columns": "",
@@ -3348,16 +3349,13 @@
     },
     "w02857": {
       "kind": "Panel",
-      "rows": 6,
+      "rows": 5,
       "cols": 6,
       "static": {
-        "title": "DigiBabel Messages",
+        "title": "",
         "widgets": [
           "w08498",
-          "w09740",
-          "w05827",
-          "w06026",
-          "w05835"
+          "w02726"
         ]
       },
       "dynamic": {
@@ -3366,69 +3364,49 @@
       },
       "id": "w02857"
     },
-    "w06026": {
-      "kind": "TextView",
-      "rows": 4,
-      "cols": 6,
-      "static": {
-        "title": ""
-      },
-      "dynamic": {
-        "text": "digibabel/messages/sent"
-      },
-      "id": "w06026",
-      "output": null
-    },
-    "w05835": {
-      "kind": "TextView",
-      "rows": 4,
-      "cols": 6,
-      "static": {
-        "title": ""
-      },
-      "dynamic": {
-        "text": "digibabel/messages/received"
-      },
-      "id": "w05835",
-      "output": null
-    },
     "w08498": {
       "kind": "Toggle",
       "rows": 1,
       "cols": 12,
       "static": {
-        "title": "Ignore tags",
+        "title": "Ignore tags in DigiBabel Messages",
         "value": "",
         "show_value": false
       },
       "dynamic": {
-        "value": "digibabel/messages/ignore_tags"
+        "value": "digibabel/ignore_tags"
       },
       "id": "w08498",
-      "output": "digibabel_msg_ignore_tags"
+      "output": "digibabel_ignore_tags"
     },
-    "w09740": {
-      "kind": "TextView",
-      "rows": 1,
+    "w03086": {
+      "kind": "DynamicPanel",
+      "rows": 9,
       "cols": 6,
       "static": {
-        "title": "SENT",
-        "text": "TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP"
+        "title": "DigiBabel Messages",
+        "card": false
       },
-      "dynamic": {},
-      "id": "w09740",
-      "output": null
+      "dynamic": {
+        "visible": "software/developer_mode",
+        "collapsible": "digibabel/exists",
+        "widgets": "digibabel/messages"
+      },
+      "id": "w03086"
     },
-    "w05827": {
+    "w02726": {
       "kind": "TextView",
-      "rows": 1,
-      "cols": 6,
+      "rows": 6,
+      "cols": 12,
       "static": {
-        "title": "RECEIVED",
-        "text": "TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP"
+        "title": "Known devices",
+        "wrap": false,
+        "autoscroll": false
       },
-      "dynamic": {},
-      "id": "w05827",
+      "dynamic": {
+        "text": "developer/known_devices"
+      },
+      "id": "w02726",
       "output": null
     }
   },
@@ -3540,6 +3518,7 @@
       "widgets": [
         "w00202",
         "w01967",
+        "w03086",
         "w02857"
       ],
       "id": "g03145",
