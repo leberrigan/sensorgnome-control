@@ -265,6 +265,7 @@ class Dashboard {
         this.ts = {}
         this.tsRefreshInterval = null
         this.uniqueTagBuckets = {} // port -> [{bucket, tags: Set}, ...one per range]
+        this.uniqueValidatedTagBuckets = {} // same, but only tags that passed their CRC check
         this.tagBuffer = []        // [{time, port, tagId}] rolling window for tally
         this.portMeta = {}         // port -> {portPath} for tally column labels
         Fs.mkdirSync(ts_dir, {recursive: true})
@@ -1810,6 +1811,8 @@ class Dashboard {
             this.ts[port] = {
                 tags: new TimeSeries(ts_dir, "ctt-tags-"+dev.attr.port),
                 unique_tags: new TimeSeries(ts_dir, "ctt-unique_tags-"+dev.attr.port),
+                validated_tags: new TimeSeries(ts_dir, "ctt-validated_tags-"+dev.attr.port),
+                unique_validated_tags: new TimeSeries(ts_dir, "ctt-unique_validated_tags-"+dev.attr.port),
             }
         } else if (dev.attr.type == "funcubeProPlus" || dev.attr.type == "funcubePro" || dev.attr.type == "rtlsdr" || dev.attr.type == "airspy" || dev.attr.type == "airspyhf" || dev.attr.type == "NanoBabel") {
             // Lotek devices produce tag detections, pulses and noise figures
@@ -1845,18 +1848,17 @@ class Dashboard {
             const time = Math.round(parseFloat(f[1])*1000)
             const tagId = f[2] || ''
             if (this.ts[port]?.tags) this.ts[port].tags.add(time, 1)
-            // track unique tag IDs per port per time-series interval for the unique_tags plot
-            if (this.ts[port]?.unique_tags && tagId) {
-                if (!this.uniqueTagBuckets[port]) this.uniqueTagBuckets[port] = []
-                const rangeValues = TimeSeries.ranges.map((_, i) => {
-                    const bucket = Math.floor(time / TimeSeries.intervals[i])
-                    if (!this.uniqueTagBuckets[port][i] || this.uniqueTagBuckets[port][i].bucket !== bucket) {
-                        this.uniqueTagBuckets[port][i] = { bucket, tags: new Set() }
-                    }
-                    this.uniqueTagBuckets[port][i].tags.add(tagId)
-                    return this.uniqueTagBuckets[port][i].tags.size
-                })
-                this.ts[port].unique_tags.max_ranges(time, rangeValues)
+            // detections whose embedded CRC-8 the receiver checked and found good
+            if (this.ts[port]?.validated_tags && this.detectionIsValidated(tag))
+                this.ts[port].validated_tags.add(time, 1)
+            // track unique tag IDs per port per time-series interval for the unique_tags plots
+            if (tagId) {
+                if (this.ts[port]?.unique_tags)
+                    this.tsCountUnique(this.ts[port].unique_tags, this.uniqueTagBuckets,
+                        port, time, tagId)
+                if (this.ts[port]?.unique_validated_tags && this.detectionIsValidated(tag))
+                    this.tsCountUnique(this.ts[port].unique_validated_tags,
+                        this.uniqueValidatedTagBuckets, port, time, tagId)
             }
             // buffer raw detections for the tally table
             if (tagId) this.tagBuffer.push({time, port, tagId})
@@ -1872,6 +1874,23 @@ class Dashboard {
         } catch (e) {
             console.warn("tsGotTag", e)
         }
+    }
+
+    // Record how many distinct tag IDs a port saw within each time-series interval, keeping
+    // the running maximum for the interval. `buckets` is a per-port store of {bucket, tags}
+    // -- one entry per range -- held separately from the series so that each unique-count
+    // plot only ever counts the IDs fed to its own store.
+    tsCountUnique(series, buckets, port, time, tagId) {
+        if (!buckets[port]) buckets[port] = []
+        const rangeValues = TimeSeries.ranges.map((_, i) => {
+            const bucket = Math.floor(time / TimeSeries.intervals[i])
+            if (!buckets[port][i] || buckets[port][i].bucket !== bucket) {
+                buckets[port][i] = { bucket, tags: new Set() }
+            }
+            buckets[port][i].tags.add(tagId)
+            return buckets[port][i].tags.size
+        })
+        series.max_ranges(time, rangeValues)
     }
 
     // process a pulse from a lotek radio
@@ -1933,7 +1952,7 @@ class Dashboard {
         const [times, values] = tsSet[0].get(range, now)
         //console.log("Got:", values)
         const interval = TimeSeries.intervals[this.ts_ix]
-        const fct = ['noise','snr','rate','unique_tags'].includes(series)
+        const fct = ['noise','snr','rate','unique_tags','unique_validated_tags'].includes(series)
             ? v => v
             : v => v == null ? null : v * 3600*1000 / interval
         const data = times.map((t, i) => [Math.floor(t/1000), fct(values[i])])
@@ -1966,6 +1985,8 @@ class Dashboard {
             } else {
                 this.tsGotTag(`T${port},${now/1000},12345678,0,1`)
                 this.tsShow('ctt-tags')
+                this.tsShow('ctt-validated_tags')
+                this.tsShow('ctt-unique_validated_tags')
             }
         }
     }
@@ -1990,7 +2011,8 @@ class Dashboard {
 
             // display
             for (const what of ['lotek-tags', 'lotek-pulses', 'lotek-noise', 'lotek-snr',
-                    'lotek-rate', 'ctt-tags', 'lotek-unique_tags', 'ctt-unique_tags']) {
+                    'lotek-rate', 'ctt-tags', 'lotek-unique_tags', 'ctt-unique_tags',
+                    'ctt-validated_tags', 'ctt-unique_validated_tags']) {
                 this.tsShow(what)
             }
             this.tsTallyShow()
@@ -2218,6 +2240,17 @@ class Dashboard {
         if (!tag.startsWith("T")) return false
         const fields = tag.trim().split(',')
         return fields.length > 4 && fields[4] === '0'
+    }
+
+    // Whether a detection record says, of itself, that it passed its integrity check.
+    // This is deliberately not the negation of detectionIsInvalid: a record that carries
+    // no verdict (a CTT receiver, or DigiBabel reporting the older CRC-less payload with
+    // -1) is not invalid, but neither has anything about it been validated, so it stays
+    // out of the validated-detections count.
+    detectionIsValidated(tag) {
+        if (!tag.startsWith("T")) return false
+        const fields = tag.trim().split(',')
+        return fields.length > 4 && fields[4] === '1'
     }
 
     handle_gotTag(tag) {

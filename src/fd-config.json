@@ -1590,7 +1590,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "CTT Tag Detections",
+        "title": "All Tag Detections",
         "axes": [
           "left"
         ],
@@ -3103,7 +3103,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Unique CTT Tags"
+        "title": "All Unique Tags"
       },
       "dynamic": {
         "span_gaps": "detections/ctt-unique_tags/labels",
@@ -3426,13 +3426,15 @@
     },
     "w09205": {
       "kind": "Panel",
-      "rows": 4,
+      "rows": 7,
       "cols": 6,
       "static": {
         "title": "FSK Tags",
         "widgets": [
           "w07258",
-          "w04309"
+          "w04309",
+          "w03572",
+          "w03370"
         ]
       },
       "dynamic": {
@@ -3459,6 +3461,34 @@
         "visible": "radios/ppm"
       },
       "id": "w01018"
+    },
+    "w03572": {
+      "kind": "TimePlot",
+      "rows": 3,
+      "cols": 6,
+      "static": {
+        "title": "Valid Tag Detections"
+      },
+      "dynamic": {
+        "data": "detections/ctt-validated_tags/data",
+        "labels": "detections/ctt-validated_tags/labels",
+        "span_gaps": "detections/ctt-validated_tags/labels"
+      },
+      "id": "w03572"
+    },
+    "w03370": {
+      "kind": "TimePlot",
+      "rows": 3,
+      "cols": 6,
+      "static": {
+        "title": "Unique Valid Tags"
+      },
+      "dynamic": {
+        "span_gaps": "detections/ctt-unique_validated_tags/labels",
+        "labels": "detections/ctt-unique_validated_tags/labels",
+        "data": "detections/ctt-unique_validated_tags/data"
+      },
+      "id": "w03370"
     }
   },
   "grids": {
