@@ -436,7 +436,7 @@
             {
                 "key": {
                     "port": ".*",
-                    "devType": "funcubePro"
+                    "devType": "funcubePro$"
                 },
                 "rate": 48000,
                 "channels": 2,

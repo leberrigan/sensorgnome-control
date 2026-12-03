@@ -523,7 +523,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Lotek Tag Detections",
+        "title": "Tag Detections",
         "axes": [
           "left"
         ],
@@ -1611,8 +1611,9 @@
       "rows": 1,
       "cols": 2,
       "static": {
-        "title": "5 mins",
-        "output_value": "5mins"
+        "title": "5 minutes",
+        "output_value": "5mins",
+        "variant": "tonal"
       },
       "dynamic": {},
       "id": "w08642",
@@ -1620,7 +1621,7 @@
     },
     "w08212": {
       "kind": "Panel",
-      "rows": 2,
+      "rows": 1,
       "cols": 3,
       "static": {
         "title": "",
@@ -1629,11 +1630,7 @@
           "w06030",
           "w02885",
           "w06290",
-          "w08177",
-          "w09840",
-          "w05490",
-          "w06493",
-          "w05356"
+          "w08177"
         ],
         "solid": true
       },
@@ -1645,8 +1642,9 @@
       "rows": 1,
       "cols": 1,
       "static": {
-        "title": "hour",
-        "output_value": "hour"
+        "title": "hours",
+        "output_value": "hour",
+        "variant": "tonal"
       },
       "dynamic": {},
       "id": "w06030",
@@ -1657,8 +1655,9 @@
       "rows": 1,
       "cols": 1,
       "static": {
-        "title": "day",
-        "output_value": "day"
+        "title": "days",
+        "output_value": "day",
+        "variant": "tonal"
       },
       "dynamic": {},
       "id": "w02885",
@@ -1669,8 +1668,9 @@
       "rows": 1,
       "cols": 1,
       "static": {
-        "title": "month",
-        "output_value": "month"
+        "title": "months",
+        "output_value": "month",
+        "variant": "tonal"
       },
       "dynamic": {},
       "id": "w06290",
@@ -1681,31 +1681,20 @@
       "rows": 1,
       "cols": 1,
       "static": {
-        "title": "year",
-        "output_value": "year"
+        "title": "years",
+        "output_value": "year",
+        "variant": "tonal"
       },
       "dynamic": {},
       "id": "w08177",
       "output": "detection_range"
-    },
-    "w06493": {
-      "kind": "PopupButton",
-      "rows": 1,
-      "cols": 3,
-      "static": {
-        "title": "Chart info",
-        "icon": "mdi-information-outline",
-        "color": "#03A9F4"
-      },
-      "dynamic": {},
-      "id": "w06493"
     },
     "w09240": {
       "kind": "TimePlot",
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Lotek Pulses",
+        "title": "Pulses",
         "axes": [
           "left"
         ],
@@ -1725,7 +1714,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Lotek Background Noise",
+        "title": "Background Noise",
         "axes": [
           "left"
         ],
@@ -1795,7 +1784,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Lotek Sample Rate",
+        "title": "Sample Rate",
         "left_unit": "/s",
         "left_decimals": 0,
         "popup_info": "Rate at which the pulse finder is receiving samples from the radio (SDR). This must be 48kHz (within rounding error) for the pulse detection to function correctly. If it is lower than 48kHz is indicates that USB packets are lost and this will affect pulse detection.",
@@ -1835,7 +1824,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Lotek SNR",
+        "title": "SNR",
         "axes": [
           "left"
         ],
@@ -3086,7 +3075,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Unique Lotek Tags",
+        "title": "Unique Tags",
         "axes": [
           "left"
         ]
@@ -3114,7 +3103,7 @@
     },
     "w02709": {
       "kind": "SimpleTable",
-      "rows": 3,
+      "rows": 5,
       "cols": 3,
       "static": {
         "title": "Unique Tags",
@@ -3415,8 +3404,9 @@
       "rows": 1,
       "cols": 3,
       "static": {
-        "title": "Show only validated tags",
-        "show_value": false
+        "title": "Only show validated tags",
+        "show_value": false,
+        "popup_info": "Validated tags are either FSK tags with the correct CRC or PPM tags that have been detected more than once."
       },
       "dynamic": {
         "value": "detections/hide_invalid"
@@ -3426,16 +3416,18 @@
     },
     "w09205": {
       "kind": "Panel",
-      "rows": 7,
-      "cols": 6,
+      "rows": 11,
+      "cols": 3,
       "static": {
-        "title": "FSK Tags",
+        "title": "",
         "widgets": [
+          "w02794",
           "w07258",
           "w04309",
           "w03572",
           "w03370"
-        ]
+        ],
+        "solid": false
       },
       "dynamic": {
         "visible": "radios/fsk"
@@ -3444,21 +3436,24 @@
     },
     "w01018": {
       "kind": "Panel",
-      "rows": 9,
-      "cols": 6,
+      "rows": 16,
+      "cols": 3,
       "static": {
-        "title": "PPM Tags",
+        "title": "",
         "widgets": [
+          "w04081",
           "w09712",
           "w09240",
           "w07135",
           "w06687",
           "w06943",
           "w04594"
-        ]
+        ],
+        "solid": false
       },
       "dynamic": {
-        "visible": "radios/ppm"
+        "visible": "radios/ppm",
+        "collapsible": "radios/ppm"
       },
       "id": "w01018"
     },
@@ -3467,7 +3462,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Valid Tag Detections"
+        "title": "Validated Tag Detections"
       },
       "dynamic": {
         "data": "detections/ctt-validated_tags/data",
@@ -3481,7 +3476,7 @@
       "rows": 3,
       "cols": 6,
       "static": {
-        "title": "Unique Valid Tags"
+        "title": "Unique Validated Tags"
       },
       "dynamic": {
         "span_gaps": "detections/ctt-unique_validated_tags/labels",
@@ -3489,6 +3484,47 @@
         "data": "detections/ctt-unique_validated_tags/data"
       },
       "id": "w03370"
+    },
+    "w04081": {
+      "kind": "Label",
+      "rows": 1,
+      "cols": 6,
+      "static": {
+        "title": "",
+        "label": "PPM Tags",
+        "size": "200%",
+        "weight": "600"
+      },
+      "dynamic": {},
+      "id": "w04081"
+    },
+    "w02794": {
+      "kind": "Label",
+      "rows": 1,
+      "cols": 6,
+      "static": {
+        "title": "",
+        "label": "FSK Tags",
+        "size": "200%",
+        "weight": "600"
+      },
+      "dynamic": {},
+      "id": "w02794"
+    },
+    "w05568": {
+      "kind": "Panel",
+      "rows": 1,
+      "cols": 3,
+      "static": {
+        "title": "",
+        "widgets": [
+          "w05356",
+          "w09840",
+          "w05490"
+        ]
+      },
+      "dynamic": {},
+      "id": "w05568"
     }
   },
   "grids": {
@@ -3548,6 +3584,7 @@
       "title": "",
       "widgets": [
         "w08212",
+        "w05568",
         "w09262",
         "w02709",
         "w09205",

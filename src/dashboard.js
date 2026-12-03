@@ -8,7 +8,8 @@ const CP = require('child_process')
 const Fs = require('fs')
 const crypto = require('crypto')
 const TimeSeries = require('./timeseries.js')
-const { DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100 } = require('./config.js')
+const PpmInterval = require('./ppminterval.js')
+const { DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100, planSupportsVAH } = require('./config.js')
 
 
 const top100k = Fs.readFileSync("/opt/sensorgnome/web-portal/top-100k-passwords.txt").toString().split('\n')
@@ -21,6 +22,12 @@ const vnstat = "/usr/bin/vnstat"
 const ts_dir = "/data/ts"
 
 const LotekFreqs = [ 166.380, 150.100, 151.500 ]
+
+// How many tags the per-tag plot will draw at once. A station can hear more tags than a
+// plot can tell apart, so the busiest are drawn and the rest left to the tally table,
+// which has room for all of them. Measuring the burst interval that makes a PPM tag worth
+// plotting at all is ppminterval.js.
+const MAX_TAG_SERIES = 20
 
 // DigiBabel developer-mode protocol log: how many lines to keep per receiver, and how
 // long to batch publishes for. Sent and received frames share one list per receiver, so
@@ -266,7 +273,8 @@ class Dashboard {
         this.tsRefreshInterval = null
         this.uniqueTagBuckets = {} // port -> [{bucket, tags: Set}, ...one per range]
         this.uniqueValidatedTagBuckets = {} // same, but only tags that passed their CRC check
-        this.tagBuffer = []        // [{time, port, tagId}] rolling window for tally
+        this.tagBuffer = []        // [{time, port, tagId, lotek, invalid}] rolling window for tally
+        this.ppmTags = {}          // PPM tagId -> {times: [ms], interval: secs|null, last: ms}
         this.portMeta = {}         // port -> {portPath} for tally column labels
         Fs.mkdirSync(ts_dir, {recursive: true})
         this.ts_sysmon = {
@@ -533,14 +541,19 @@ class Dashboard {
 
         const typeLowG = (HubMan.devs[port]?.attr?.type || '').toLowerCase()
 
-        // Block VAH switch when the plan has only GnuRadio plugins: VAH crashes trying to
-        // load a Python plugin via VAMP (exit code 11), triggering a re-enumeration loop.
+        // Block the VAH switch when the plan has no plugin VAH can load: it exits with code
+        // 11 trying to load a Python plugin via VAMP, triggering a re-enumeration loop.
+        // Decided from the plan's plugins, NOT from plan.pulseFinder: pulseFinder is what
+        // this very handler writes via setPortPlan, so reading it would refuse every switch
+        // back to VAH after the first switch to GRH.
         if (!grh) {
             const devType = HubMan.devs[port]?.attr?.type || ''
             const acqPlan = Acquisition.lookup(port, devType)?.plan
-            if (acqPlan?.pulseFinder === 'gnuradio') {
+            if (acqPlan && !planSupportsVAH(acqPlan)) {
+                const libs = (acqPlan.plugins || []).map(pl => pl?.library).filter(Boolean).join(', ')
                 FlexDash.set(`devices/${port}/grh`, 'GRH')
-                this.devicesLogPush(`Port ${port}: VAH unavailable — plan has only GnuRadio plugins`)
+                this.devicesLogPush(`Port ${port}: VAH unavailable — plan has only GnuRadio ` +
+                                    `plugins (${libs || 'none'})`)
                 return
             }
         }
@@ -908,10 +921,14 @@ class Dashboard {
         this.devicesLogPush(`Port ${port}: disconnected`)
         this.updateDigibabelPanels()
 
-        // If this removal is unexpected (not triggered by our toggle cycle), clear any
-        // mode override so the device restarts in its default pipeline mode. This breaks
-        // crash loops caused by plan-incompatible mode switches (e.g. funcubeProPlus VAH
-        // trying to load a gnuradio-only VAMP plugin).
+        // If this removal is unexpected (not triggered by our toggle cycle), drop the
+        // in-memory mode override. NOTE this does not by itself put the device back on its
+        // default pipeline: the port-specific plan entry setPortPlan() wrote still carries
+        // pulseFinder, and both getSensor and handle_devAdded fall back to it. The
+        // plan-incompatible switch this was written to recover from (VAH on a plan whose
+        // only plugin is a GnuRadio one) is now refused up front in handle_dev_grh, so this
+        // is left as the lighter of the two actions -- reverting the stored plan here would
+        // also throw away a deliberate GRH choice every time a dongle is unplugged.
         if (this._intentionalRemove?.has(port)) {
             this._intentionalRemove.delete(port)
         } else if (Acquisition.devModeOverrides?.[port]) {
@@ -1019,13 +1036,20 @@ class Dashboard {
         FlexDash.set('digibabel/ignore_tags', this.digibabel_ignore_tags)
     }
 
-    // Toggle: hide detections that failed their own integrity check from the detection
-    // log. A live view filter only -- the detections are still counted, graphed, written
-    // to the data files and uploaded, and lines already in the log are left alone, so
-    // this takes effect from the next detection on.
+    // Toggle: hide detections that nothing vouches for from the detection log and the
+    // tally table. The two families of receiver mean different things by that. An FSK
+    // receiver checks the CRC the tag embeds and reports the verdict in the record, so an
+    // invalid FSK detection is one that says of itself that it failed. A PPM detection
+    // carries nothing that can be checked on its own, so it counts as corroborated only
+    // once its tag has been heard often enough to give up its burst interval.
+    // A live view filter only -- the detections are still counted, graphed, written to the
+    // data files and uploaded. Lines already in the log are left alone, so for the log this
+    // takes effect from the next detection on; the tally is redrawn here and then on every
+    // refresh, so it reflects the toggle straight away.
     handle_dash_hide_invalid_tags(value) {
         this.hide_invalid_tags = !!value
         FlexDash.set('detections/hide_invalid', this.hide_invalid_tags)
+        this.tsTallyShow()
     }
 
     // ===== DigiBabel serial numbers, per receiver
@@ -1847,6 +1871,10 @@ class Dashboard {
             const port = mm[2]
             const time = Math.round(parseFloat(f[1])*1000)
             const tagId = f[2] || ''
+            // Which family of receiver this came from. find_tags and burstfinder both
+            // report PPM tags as "L<port>,...", CTT/DigiBabel report FSK tags as "T...",
+            // and the two mean different things by an invalid detection.
+            const lotek = tag.startsWith('L')
             if (this.ts[port]?.tags) this.ts[port].tags.add(time, 1)
             // detections whose embedded CRC-8 the receiver checked and found good
             if (this.ts[port]?.validated_tags && this.detectionIsValidated(tag))
@@ -1860,8 +1888,15 @@ class Dashboard {
                     this.tsCountUnique(this.ts[port].unique_validated_tags,
                         this.uniqueValidatedTagBuckets, port, time, tagId)
             }
-            // buffer raw detections for the tally table
-            if (tagId) this.tagBuffer.push({time, port, tagId})
+            // track how often each PPM tag is heard, which is what yields its burst
+            // interval; do this before buffering so the tally and the log, which both ask
+            // for the interval afterwards, see this detection's contribution to it
+            if (tagId && lotek) this.ppmGotTag(tagId, time)
+            // buffer raw detections for the tally table and the per-tag plot
+            if (tagId) this.tagBuffer.push({
+                time, port, tagId, lotek,
+                invalid: !lotek && this.detectionIsInvalid(tag),
+            })
             // we already record noise and snr for the pulses, so don't do it again
             // if (this.ts[port]?.noise && f.length >= 8) {
             //     const noise = parseFloat(f[7])
@@ -1891,6 +1926,114 @@ class Dashboard {
             return buckets[port][i].tags.size
         })
         series.max_ranges(time, rangeValues)
+    }
+
+    // ===== PPM burst intervals
+    // A PPM (Lotek) coded tag repeats its burst at a fixed interval, and that interval is
+    // the only thing about a PPM detection the station can check for itself: hear the same
+    // manufacturer ID at a spacing that holds up and the detection is corroborated; hear
+    // it once and it may as well have been noise. find_tags already knows the interval for
+    // tags in the tag database and writes it into the ID it reports (proj#id@freq:interval),
+    // but burstfinder reports a bare manufacturer ID, so for those it has to be measured.
+
+    // Fold a PPM detection into what is known about its tag. Two detections closer together
+    // than PpmInterval.MIN_GAP_MS are one burst heard twice -- on a second port, or reported twice --
+    // and the later one is dropped so it cannot pass as an implausibly short interval. An
+    // interval once worked out is kept even if the tag then goes quiet, because it is a
+    // property of the tag rather than of how well it is being heard at the moment.
+    ppmGotTag(tagId, time) {
+        let e = this.ppmTags[tagId]
+        if (!e) e = this.ppmTags[tagId] = { times: [], interval: null, last: 0 }
+        if (time > e.last) e.last = time
+        // insert in time order: detections from different ports can arrive slightly out of it
+        let i = e.times.length
+        while (i > 0 && e.times[i-1] > time) i--
+        if ((i > 0 && time - e.times[i-1] < PpmInterval.MIN_GAP_MS) ||
+            (i < e.times.length && e.times[i] - time < PpmInterval.MIN_GAP_MS)) return
+        e.times.splice(i, 0, time)
+        // only recent detections say anything about the interval, and a tag heard steadily
+        // would otherwise accumulate times without limit
+        const cutoff = e.last - PpmInterval.WINDOW_MS
+        while (e.times.length && e.times[0] < cutoff) e.times.shift()
+        const interval = PpmInterval.estimateBurstInterval(e.times)
+        if (interval !== null) e.interval = interval
+    }
+
+    // The burst interval to label a PPM tag with, as the string to display, or null if it
+    // has none yet. An ID that find_tags matched against the tag database already ends in
+    // the interval the database holds, which is better than anything measurable here, so
+    // that one wins.
+    ppmInterval(tagId) {
+        const known = tagId.match(/:(\d+(?:\.\d+)?)$/)
+        if (known) return known[1]
+        const interval = this.ppmTags[tagId]?.interval
+        return interval == null ? null : interval.toFixed(1)
+    }
+
+    // How a PPM tag is named in the tally and the per-tag plot: its manufacturer ID and,
+    // once there is one, its burst interval. A find_tags ID spells the interval out already
+    // as part of its own shape, so it is left as it is rather than carrying it twice.
+    ppmLabel(tagId) {
+        const interval = this.ppmInterval(tagId)
+        if (interval === null) return tagId
+        if (tagId.endsWith(':' + interval)) return tagId
+        return `${tagId} @ ${interval}`
+    }
+
+    // Whether nothing yet corroborates detections of this PPM tag.
+    ppmIsInvalid(tagId) {
+        return this.ppmInterval(tagId) === null
+    }
+
+    // Publish the per-tag plot: one series per tag the station can stand behind, counted
+    // across all ports into the same bins and the same detections-per-hour units the other
+    // detection plots use. Both receiver families share the one stream, each tag named the
+    // way the tally names it -- a PPM tag by its manufacturer ID and burst interval, an FSK
+    // tag by its ID alone. Series are kept by that label rather than by ID, so a PPM
+    // manufacturer ID that happens to read like an FSK one cannot be drawn as one series.
+    //   Detections nothing corroborates are left out whatever the hide-invalid toggle says:
+    // following the tags the station is sure of is what this plot is for, where showing
+    // everything that was heard is the tally's job.
+    tsTagsShow() {
+        try {
+            const interval = TimeSeries.intervals[this.ts_ix]
+            const limit = TimeSeries.limits[this.ts_ix]
+            const lastBucket = Math.floor(Date.now() / interval)
+            const firstBucket = lastBucket - limit + 1
+
+            // count each tag per bin, and in total so the busiest can be picked out below
+            const counts = {}   // label -> Array(limit) of detections in that bin
+            const totals = {}   // label -> detections across the whole range
+            for (const e of this.tagBuffer) {
+                if (this.detectionUncorroborated(e)) continue
+                const bucket = Math.floor(e.time / interval)
+                if (bucket < firstBucket || bucket > lastBucket) continue
+                const label = e.lotek ? this.ppmLabel(e.tagId) : e.tagId
+                if (!counts[label]) {
+                    counts[label] = Array(limit).fill(0)
+                    totals[label] = 0
+                }
+                counts[label][bucket - firstBucket]++
+                totals[label]++
+            }
+
+            // a station can hear more tags at once than a plot can tell apart, so draw the
+            // busiest and leave the rest to the tally, which has room for all of them
+            const labels = Object.keys(counts)
+                .sort((a, b) => totals[b] - totals[a] || a.localeCompare(b))
+                .slice(0, MAX_TAG_SERIES)
+
+            const perHour = 3600*1000 / interval
+            const data = Array(limit)
+            for (let i = 0; i < limit; i++) {
+                data[i] = [ (firstBucket + i) * interval / 1000,
+                    ...labels.map(l => counts[l][i] * perHour) ]
+            }
+            FlexDash.set('detections/tags/data', data)
+            FlexDash.set('detections/tags/labels', labels)
+        } catch(e) {
+            console.warn("tsTagsShow", e)
+        }
     }
 
     // process a pulse from a lotek radio
@@ -1944,7 +2087,9 @@ class Dashboard {
         //console.log(`tsShow: ${what} ${tsSet.length} devices:`, tsSet.length)
         // get the data together
         if (tsSet.length == 0) {
-            FlexDash.set(`detections/${series}`, { data: [], labels })
+            // the full name, not just the series: the plots are bound to detections/<what>,
+            // and detections/tags in particular is the per-tag plot's own subtree
+            FlexDash.set(`detections/${what}`, { data: [], labels })
             return
         }
         const now = Date.now()
@@ -2008,6 +2153,11 @@ class Dashboard {
             const cutoff = Date.now() - maxAge
             const trimIdx = this.tagBuffer.findIndex(e => e.time >= cutoff)
             if (trimIdx > 0) this.tagBuffer.splice(0, trimIdx)
+            // drop PPM tags whose last detection has aged out of the buffer along with it,
+            // so what is remembered about intervals cannot outlive the detections behind it
+            for (const tagId in this.ppmTags) {
+                if (this.ppmTags[tagId].last < cutoff) delete this.ppmTags[tagId]
+            }
 
             // display
             for (const what of ['lotek-tags', 'lotek-pulses', 'lotek-noise', 'lotek-snr',
@@ -2015,6 +2165,7 @@ class Dashboard {
                     'ctt-validated_tags', 'ctt-unique_validated_tags']) {
                 this.tsShow(what)
             }
+            this.tsTagsShow()
             this.tsTallyShow()
             this.sysmonShow()
         } catch (e) {
@@ -2063,6 +2214,23 @@ class Dashboard {
         }
     }
 
+    // Whether nothing corroborates a buffered detection. What corroboration there is to be
+    // had depends on the receiver: an FSK record carries the verdict of the CRC check the
+    // receiver ran against the ID the tag embeds, while a PPM detection has nothing to
+    // check and is uncorroborated for as long as its tag's burst interval is unknown. An
+    // FSK record from a receiver that reports no verdict at all is not a failed check, so
+    // it is left in.
+    //   Note this is a property of detections, not of tags: an FSK tag with a few bad reads
+    // among good ones still counts, with those reads left out.
+    detectionUncorroborated(e) {
+        return e.lotek ? this.ppmIsInvalid(e.tagId) : e.invalid
+    }
+
+    // Whether the hide-invalid toggle takes a buffered detection out of the tally.
+    tallyHidden(e) {
+        return this.hide_invalid_tags && this.detectionUncorroborated(e)
+    }
+
     // compute tag-detection tally for the current range and push to FlexDash
     tsTallyShow() {
         try {
@@ -2083,11 +2251,14 @@ class Dashboard {
                 return code ? `p${port} (${code})` : `p${port}`
             })]
 
-            const entries = this.tagBuffer.filter(e => e.time >= cutoff)
+            const entries = this.tagBuffer.filter(e => e.time >= cutoff && !this.tallyHidden(e))
             const tallyMap = {}
-            for (const {port, tagId} of entries) {
-                if (!tallyMap[tagId]) tallyMap[tagId] = {}
-                tallyMap[tagId][port] = (tallyMap[tagId][port] || 0) + 1
+            for (const {port, tagId, lotek} of entries) {
+                // a PPM tag is listed under its interval as well as its ID once it has one;
+                // the label is a function of the ID alone, so rows cannot be split by it
+                const label = lotek ? this.ppmLabel(tagId) : tagId
+                if (!tallyMap[label]) tallyMap[label] = {}
+                tallyMap[label][port] = (tallyMap[label][port] || 0) + 1
             }
 
             const data = Object.entries(tallyMap)
@@ -2253,13 +2424,29 @@ class Dashboard {
         return fields.length > 4 && fields[4] === '1'
     }
 
+    // Whether the hide-invalid toggle keeps a detection out of the live log. An FSK record
+    // reports its own CRC verdict; a PPM record is uncorroborated while its tag's burst
+    // interval is still unknown. The detection has already gone through tsGotTag by the
+    // time this is asked, so the hit that first makes a tag's interval measurable is itself
+    // logged rather than being the last one dropped.
+    detectionHiddenFromLog(tag) {
+        if (!this.hide_invalid_tags) return false
+        if (tag.startsWith("L")) {
+            const tagId = tag.trim().split(',')[2]
+            return !!tagId && this.ppmIsInvalid(tagId)
+        }
+        return this.detectionIsInvalid(tag)
+    }
+
     handle_gotTag(tag) {
         if (!tag.match(/^[A-Za-z][0-9]/)) return
         if (tag.startsWith("T")) this.detections.ctt[this.detections.ctt.length-1]++
         FlexDash.set('detections_5min', this.detections)
-        if (!(this.hide_invalid_tags && this.detectionIsInvalid(tag)))
-            this.detectionLogPush(this.fmtTagDetection(tag))
+        // count it before deciding whether to log it: for a PPM tag this detection may be
+        // the one that pins down its burst interval, which is what the decision turns on
         if (!tag.startsWith("n")) this.tsGotTag(tag.trim())
+        if (!this.detectionHiddenFromLog(tag))
+            this.detectionLogPush(this.fmtTagDetection(tag))
         // direction finding
         if (this.df_enable && this.df_tags) {
             let tt = tag.trim().split(",")
@@ -2280,13 +2467,16 @@ class Dashboard {
         if (burst.src == 'BF' && bf.method != 'burstfinder' && !bf.both_ui) return
 
         this.tsGotTag(`L${burst.info[0]},${burst.info[1]},${burst.info[2]}`)
+        // burstfinder reports a bare manufacturer ID, so this burst is only corroborated if
+        // the ID has been heard at a spacing that yields an interval -- including just now
+        if (this.hide_invalid_tags && this.ppmIsInvalid(burst.info[2])) return
 
         const ts = (new Date(burst.info[1]*1000)).toISOString().replace(/.*T/, '').replace(/\..*/, '')
         const meanFreq = parseFloat(burst.meanFreq).toFixed(3)
         const sdFreq = parseFloat(burst.sdFreq).toFixed(3)
         const minSnr = parseFloat(burst.minSnr).toFixed(1)
         this.detectionLogPush(
-            `BUR B${burst.info[0]} ${ts}: #${burst.info[2]} ${meanFreq}kHz±${sdFreq} snr:${minSnr}dB src=${burst.src}`
+            `BUR B${burst.info[0]} ${ts}: #${this.ppmLabel(burst.info[2])} ${meanFreq}kHz±${sdFreq} snr:${minSnr}dB src=${burst.src}`
         )
     }
 

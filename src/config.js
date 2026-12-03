@@ -36,6 +36,24 @@ function normalizeDigibabelSettings(src, fallback = DIGIBABEL_DEFAULTS, where = 
     return out
 }
 
+// Whether vamp-alsa-host can run a plan, i.e. whether it has at least one VAMP plugin
+// to load. The airspy and airspyhf plans list `detect_pulses.py`, a GnuRadio plugin that
+// VAH cannot load: it exits with code 11 and the device re-enumerates in a loop, so those
+// plans are GRH-only. The rtlsdr / funcubePro / funcubeProPlus plans list
+// `lotek-plugins.so`, which VAH loads fine. A plan with no plugins at all (usbAudio) is
+// plain VAH recording, so it qualifies.
+//
+// This deliberately does NOT look at `plan.pulseFinder`. That field records which host the
+// plan *wants*, and the dashboard's GRH/VAH toggle writes it (see setPortPlan below), so
+// reading it here would make the user's own GRH switch look like a GRH-only plan and block
+// the way back to VAH.
+function planSupportsVAH(plan) {
+    if (!plan) return false
+    const plugins = plan.plugins
+    if (!Array.isArray(plugins) || plugins.length === 0) return true
+    return plugins.some(pl => !/\.py$/i.test(String(pl?.library ?? '')))
+}
+
 // Resolve the settings for one port out of an emitted/stored `digibabel` object.
 // Exported so digibabel.js can resolve its own port from the "acquisition" event.
 function digibabelSettingsFor(digibabel, port) {
@@ -93,10 +111,21 @@ class Acquisition {
             }
             d.digibabel = { ...dbBase, ports: dbPorts }
 
+            // devModeOverrides is derived state, not a setting: it is rebuilt from the
+            // port-specific plan entries just below and _saveToFile() never writes it, so
+            // a value in the file does nothing. Drop it rather than let it sit there
+            // looking authoritative in the dashboard's acquisition view.
+            if (d.devModeOverrides) {
+                console.log("Acquisition: ignoring devModeOverrides from " + path +
+                            " (derived from the port-specific entries in plans, not stored)")
+                delete d.devModeOverrides
+            }
+
             // log some info
             for (let j in d) this[j] = d[j]
-            // Restore per-port overrides from port-specific plan entries so that
-            // GRH/VAH choices made in previous sessions survive restarts.
+            // Per-port GRH/VAH choices, in memory only, rebuilt here from the port-specific
+            // plan entries that setPortPlan() writes -- those are what actually survive a
+            // restart. Keep this consistent with them; nothing else persists it.
             this.devModeOverrides = {}
             for (const p of (this.plans || [])) {
                 if (/^\d+$/.test(p.key.port)) {
@@ -315,4 +344,4 @@ class Acquisition {
 
 module.exports = { Acquisition, DIGIBABEL_ENCODINGS, DIGIBABEL_DEFAULTS,
                    DIGIBABEL_ENCODING_25, DIGIBABEL_ENCODING_100,
-                   normalizeDigibabelSettings, digibabelSettingsFor }
+                   normalizeDigibabelSettings, digibabelSettingsFor, planSupportsVAH }
