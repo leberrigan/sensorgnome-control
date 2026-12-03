@@ -521,7 +521,7 @@
     "w09712": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Lotek Tag Detections",
         "axes": [
@@ -1588,7 +1588,7 @@
     "w07258": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "CTT Tag Detections",
         "axes": [
@@ -1620,7 +1620,7 @@
     },
     "w08212": {
       "kind": "Panel",
-      "rows": 1,
+      "rows": 2,
       "cols": 3,
       "static": {
         "title": "",
@@ -1632,7 +1632,8 @@
           "w08177",
           "w09840",
           "w05490",
-          "w06493"
+          "w06493",
+          "w05356"
         ],
         "solid": true
       },
@@ -1702,7 +1703,7 @@
     "w09240": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Lotek Pulses",
         "axes": [
@@ -1722,7 +1723,7 @@
     "w07135": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Lotek Background Noise",
         "axes": [
@@ -1792,7 +1793,7 @@
     "w06943": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Lotek Sample Rate",
         "left_unit": "/s",
@@ -1832,7 +1833,7 @@
     "w06687": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Lotek SNR",
         "axes": [
@@ -3083,7 +3084,7 @@
     "w04594": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Unique Lotek Tags",
         "axes": [
@@ -3100,7 +3101,7 @@
     "w04309": {
       "kind": "TimePlot",
       "rows": 3,
-      "cols": 3,
+      "cols": 6,
       "static": {
         "title": "Unique CTT Tags"
       },
@@ -3113,7 +3114,7 @@
     },
     "w02709": {
       "kind": "SimpleTable",
-      "rows": 4,
+      "rows": 3,
       "cols": 3,
       "static": {
         "title": "Unique Tags",
@@ -3408,6 +3409,56 @@
       },
       "id": "w02726",
       "output": null
+    },
+    "w05356": {
+      "kind": "Toggle",
+      "rows": 1,
+      "cols": 3,
+      "static": {
+        "title": "Show only validated tags",
+        "show_value": false
+      },
+      "dynamic": {
+        "value": "detections/hide_invalid"
+      },
+      "id": "w05356",
+      "output": "hide_invalid_tags"
+    },
+    "w09205": {
+      "kind": "Panel",
+      "rows": 4,
+      "cols": 6,
+      "static": {
+        "title": "FSK Tags",
+        "widgets": [
+          "w07258",
+          "w04309"
+        ]
+      },
+      "dynamic": {
+        "visible": "radios/fsk"
+      },
+      "id": "w09205"
+    },
+    "w01018": {
+      "kind": "Panel",
+      "rows": 9,
+      "cols": 6,
+      "static": {
+        "title": "PPM Tags",
+        "widgets": [
+          "w09712",
+          "w09240",
+          "w07135",
+          "w06687",
+          "w06943",
+          "w04594"
+        ]
+      },
+      "dynamic": {
+        "visible": "radios/ppm"
+      },
+      "id": "w01018"
     }
   },
   "grids": {
@@ -3468,15 +3519,9 @@
       "widgets": [
         "w08212",
         "w09262",
-        "w07258",
-        "w09712",
-        "w09240",
-        "w07135",
-        "w06687",
-        "w06943",
-        "w04594",
-        "w04309",
-        "w02709"
+        "w02709",
+        "w09205",
+        "w01018"
       ],
       "id": "g08970",
       "max_cols": 6

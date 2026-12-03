@@ -194,6 +194,7 @@ class Dashboard {
             'dash_allow_shutdown', 'dash_software_shutdown', 'dash_software_restart',
             'dash_disable_uploads', 'dash_developer_mode',
             'dash_digibabel_ignore_tags', 'digibabelStore',
+            'dash_hide_invalid_tags',
             'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
@@ -250,6 +251,9 @@ class Dashboard {
         this.digibabel_msgs_dirty = new Set() // ports whose text is waiting to be published
         this.digibabel_msgs_timer = null
         this.digibabel_ignore_tags = true
+        // Toggle: leave detections that failed their own integrity check out of the
+        // detection log. Off by default, so the log shows everything unless asked.
+        this.hide_invalid_tags = false
         // What the developer-mode "Send command" pop-up has been filled in with, per port.
         // The three fields and the send button are separate widgets, so the typed values
         // have to be held somewhere between the last field losing focus and the button
@@ -321,6 +325,7 @@ class Dashboard {
         FlexDash.set('df_log', "")
         FlexDash.set('devices_log', "")
         FlexDash.set('digibabel/ignore_tags', this.digibabel_ignore_tags)
+        FlexDash.set('detections/hide_invalid', this.hide_invalid_tags)
         FlexDash.set(KNOWN_DEVICES_KEY, "")
         this.updateDigibabelPanels()
         FlexDash.set('rtl_sdr_gain', {})
@@ -1011,6 +1016,15 @@ class Dashboard {
     handle_dash_digibabel_ignore_tags(value) {
         this.digibabel_ignore_tags = !!value
         FlexDash.set('digibabel/ignore_tags', this.digibabel_ignore_tags)
+    }
+
+    // Toggle: hide detections that failed their own integrity check from the detection
+    // log. A live view filter only -- the detections are still counted, graphed, written
+    // to the data files and uploaded, and lines already in the log are left alone, so
+    // this takes effect from the next detection on.
+    handle_dash_hide_invalid_tags(value) {
+        this.hide_invalid_tags = !!value
+        FlexDash.set('detections/hide_invalid', this.hide_invalid_tags)
     }
 
     // ===== DigiBabel serial numbers, per receiver
@@ -2194,11 +2208,24 @@ class Dashboard {
         }
     }
 
+    // Whether a detection record says, of itself, that it failed its integrity check.
+    // Only DigiBabel reports this: its records carry a fifth field holding the result of
+    // checking the CRC-8 the tag embeds in its ID -- 1 passed, 0 failed, -1 the receiver
+    // used the older payload format that has no CRC to check. A CTT record ends at the
+    // fourth field and a Lotek one is a different shape entirely, so requiring the "T"
+    // prefix and the extra field keeps this from reading some other receiver's column.
+    detectionIsInvalid(tag) {
+        if (!tag.startsWith("T")) return false
+        const fields = tag.trim().split(',')
+        return fields.length > 4 && fields[4] === '0'
+    }
+
     handle_gotTag(tag) {
         if (!tag.match(/^[A-Za-z][0-9]/)) return
         if (tag.startsWith("T")) this.detections.ctt[this.detections.ctt.length-1]++
         FlexDash.set('detections_5min', this.detections)
-        this.detectionLogPush(this.fmtTagDetection(tag))
+        if (!(this.hide_invalid_tags && this.detectionIsInvalid(tag)))
+            this.detectionLogPush(this.fmtTagDetection(tag))
         if (!tag.startsWith("n")) this.tsGotTag(tag.trim())
         // direction finding
         if (this.df_enable && this.df_tags) {
