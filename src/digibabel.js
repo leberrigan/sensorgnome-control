@@ -12,9 +12,23 @@
 //   is created, it begins recording tag detections. The device reports detections
 //   via an FTDI FT232 USB serial adapter running at 230400 bps.
 //   
-//   The protocol uses a framed format:
-//     START_FLAG (0x3C '<') | LENGTH (1 byte) | MESSAGE_CODE | COMMAND_CODE | 
-//     OPERATION_CODE | PAYLOAD (N bytes) | CRC16 (2 bytes, MSB first) | STOP_FLAG (0x3E '>')
+//   The protocol uses a framed format, the same one in both directions -- a response has
+//   the same shape as the command that provoked it:
+//     START_FLAG (0x3C '<') | LENGTH (2 bytes, LSB first) | COMMAND_CODE |
+//     OPERATION_CODE | PAYLOAD (LENGTH bytes) | CRC16 (2 bytes, MSB first) | STOP_FLAG (0x3E '>')
+//
+//   LENGTH counts the payload alone -- the bytes between the operation code and the CRC --
+//   and is two bytes, LSB first, so a one-byte payload goes out, and comes back, as 01 00.
+//   That puts the command code at offset 3, the operation code at 4 and the payload at 5:
+//   a one-byte ack reads 3C 0100 0C 00 FF 916B 3E.  The CRC behind the payload travels the
+//   other way round, MSB first, and covers the command code through the payload --
+//   everything between the LENGTH field and the CRC itself.
+//
+//   There is no message-code byte.  Earlier versions of this module read the length as a
+//   single byte and called the second length byte a "message code, always 0x00", which
+//   came to the same bytes for every payload this protocol carries (all well under 256
+//   bytes, so the high length byte really is 0x00) -- but it is the wrong model, and it
+//   broke the moment the length was widened to the two bytes the protocol specifies.
 //
 //   Tag detections have COMMAND_CODE = 0x82 and contain one of two payload schemas:
 //
@@ -99,8 +113,19 @@ const DEFAULT_EXTENDED_PAYLOAD = true
 // Protocol constants
 const START_FLAG = 0x3C  // '<'
 const STOP_FLAG = 0x3E   // '>'
+// Frame geometry, the same for a command and for the response it provokes. The payload
+// length field is two bytes, LSB first -- a one-byte payload is 01 00 -- which puts the
+// command code at offset 3, the operation code at 4 and the payload at 5. There is no
+// message-code byte; see the file header for the one this module used to think it saw.
+const LENGTH_FIELD_LEN = 2
+const COMMAND_CODE_OFFSET = 1 + LENGTH_FIELD_LEN
+const OPERATION_CODE_OFFSET = COMMAND_CODE_OFFSET + 1
+const PAYLOAD_OFFSET = COMMAND_CODE_OFFSET + 2
+// Everything in a frame that is not payload: start flag, length field and the two codes
+// ahead of it, CRC16 and stop flag behind it.
+const FRAME_OVERHEAD = PAYLOAD_OFFSET + 3
+const MAX_PAYLOAD_LEN = 0xFFFF
 const TAG_DETECTION_CMD = 0x82
-const CMD_MSG_CODE = 0x00 // Message code (always 0x00)
 const CMD_OP_CODE = 0x00 // Operation code (almost always 0x00)
 const CMD_PL = 0x01 // Command payload (always 0x01)
 // Bytes to enable detection forwarding from the digibabel
@@ -130,6 +155,17 @@ const RF_MODULE_RESET_PL = 0x01 // Command payload
 const RF_MODULE_RESET_ACK_PL = 0xFE // Expected ACK payload on firmware that replies 0xFE
 // Settle time after an RF module reset, before further commands are sent.
 const RF_MODULE_RESET_SETTLE_MS = 500
+// Firmware version labels. These are not read off the receiver -- nothing in any reply
+// reports a version number -- they are inferred from which commands it answers:
+//   0    READ_CFG (0x0C op 0x01) is not supported; it echoes the command back instead
+//   1    READ_CFG returns the 6-byte config payload
+//   1.1  an RF module reset is acknowledged with 0xFE, meaning the reset itself latches
+//        new RF parameters (DBU-1a behaviour) rather than needing a power cycle
+// The fractional part is deliberate: dashboard.js turns .1 into the letter "a" to build
+// the "DigiBabel-1a" device type label Lotek uses.
+const FW_VERSION_NONE = 0
+const FW_VERSION_READ_CFG = 1
+const FW_VERSION_RESET_LATCHES = 1.1
 // "Set RF parameters": sets sync word, frequency deviation, bit rate and whether
 // the extended payload format is used. See the payload layout in the file header.
 const RF_PARAMS_CMD_CODE = 0x0B // Command code
@@ -163,8 +199,8 @@ const CMD_ACK_TIMEOUT_MS = 2000
 //   DIR TS                     PORT  START SIZE  CMD   OP    PAYLOAD             CRC     STOP
 //
 // DIR is an arrow giving the direction the frame travelled; everything from START on is
-// hex. Note the layout skips the message-code byte that the wire format carries between
-// the payload size and the command code; it is always 0x00.
+// hex. SIZE is both bytes of the length field, in the order they travelled, so a
+// one-byte payload reads 0100.
 //
 // Both that header (exported as MSG_LOG_HEADER, which the dashboard publishes into the
 // header widget above each panel) and the data lines are generated from MSG_LOG_COLS, so
@@ -212,18 +248,22 @@ function msgLogTimestamp(when) {
 // taking the fields separately, so a logged line always shows what is actually on the
 // wire -- including a start/stop flag or CRC that isn't what we expected.
 function formatFrameLine(port, direction, frame) {
-  const length = frame[1]
-  const payload = frame.slice(5, 5 + length)
+  const length = frame.readUInt16LE(1)
+  const payload = frame.slice(PAYLOAD_OFFSET, PAYLOAD_OFFSET + length)
+  const crcOffset = PAYLOAD_OFFSET + length
+  // The SIZE column shows the length field's bytes in the order they travelled, like
+  // every other column here, so a one-byte payload sent as 01 00 reads "0100".
+  const sizeHex = hex8(frame[1]) + hex8(frame[2])
   return msgLogRow([
     direction === 'sent' ? MSG_LOG_DIR_SENT : MSG_LOG_DIR_RECV,
     msgLogTimestamp(new Date()),
     String(port),
     hex8(frame[0]),
-    hex8(length),
-    hex8(frame[3]),
-    hex8(frame[4]),
+    sizeHex,
+    hex8(frame[COMMAND_CODE_OFFSET]),
+    hex8(frame[OPERATION_CODE_OFFSET]),
     payload.toString('hex').toUpperCase(),
-    hex8(frame[5 + length]) + hex8(frame[6 + length]),
+    hex8(frame[crcOffset]) + hex8(frame[crcOffset + 1]),
     hex8(frame[frame.length - 1]),
   ])
 }
@@ -327,17 +367,27 @@ function hamming74ErrorCorrection(codeword) {
   return { correctedCodeword: correctedCodeword & 0x7F, corrected }
 }
 
-function buildFrame(messageCode, commandCode, operationCode, payload) {
-  // Build a complete framed DigiBabel command with CRC and delimiters.
+function buildFrame(commandCode, operationCode, payload) {
+  // Build a complete framed DigiBabel command with CRC and delimiters:
+  //
+  //   START | LENGTH (2 bytes, LSB first: a one-byte payload is 01 00) | COMMAND |
+  //   OPERATION | PAYLOAD (LENGTH bytes, at offset 5) | CRC16 (2 bytes, MSB first) | STOP
+  //
+  // LENGTH counts the payload alone: the bytes from offset 5 up to, but not including,
+  // the CRC.  The CRC covers the command and operation codes and the payload, i.e.
+  // everything between the length field and the CRC itself.
   const N = payload.length
-  if (N > 255) {
-    throw new Error('Payload length must be <= 255')
+  if (N > MAX_PAYLOAD_LEN) {
+    throw new Error(`Payload length must be <= ${MAX_PAYLOAD_LEN}`)
   }
-  
-  const head = Buffer.from([N, messageCode, commandCode, operationCode])
+
+  const head = Buffer.alloc(LENGTH_FIELD_LEN + 2)
+  head.writeUInt16LE(N, 0)
+  head[LENGTH_FIELD_LEN] = commandCode & 0xFF
+  head[LENGTH_FIELD_LEN + 1] = operationCode & 0xFF
   const core = Buffer.concat([head, payload])
-  const crc = calcCrc16(core.slice(1), 0, 0)
-  
+  const crc = calcCrc16(core.slice(LENGTH_FIELD_LEN), 0, 0)
+
   return Buffer.concat([
     Buffer.from([START_FLAG]),
     core,
@@ -470,7 +520,15 @@ class DigiBabel {
     this.pendingControlAck = null // pending control-command acknowledgement waiter
     // Gates the sent/received message log below. Toggled from the dashboard at any time.
     this.developerMode = developerModeEnabled()
-    this.fwVersion = 0 // 0 = no READ_CFG support, 1+ = READ_CFG responded with config payload
+    // Inferred firmware version; see FW_VERSION_* above. Raised by setFwVersion() only,
+    // which is also the one place it is announced to the dashboard.
+    this.fwVersion = FW_VERSION_NONE
+    // Whether the RF module reset sent by the most recent setRfParameters() was
+    // acknowledged with 0xFE. Kept apart from fwVersion deliberately: the version is a
+    // label that may be recovered from the store without talking to the receiver, while
+    // this must only ever reflect what this receiver answered on this write. See
+    // rfParametersLatched().
+    this.resetLatchedAck = false
     // Identity and configuration state, all filled in during init: the serial number
     // read off the receiver, which model it turned out to be, whether it is holding a
     // configuration it hasn't started using yet, and the other port reporting the same
@@ -609,12 +667,12 @@ class DigiBabel {
       direction,
       // Lets the dashboard filter out detections, which otherwise swamp the received
       // panel. Flagged here so the command code stays knowledge of this module.
-      isTag: frame[3] === TAG_DETECTION_CMD,
+      isTag: frame[COMMAND_CODE_OFFSET] === TAG_DETECTION_CMD,
       line: formatFrameLine(this.getPort(), direction, frame),
     })
   }
 
-  sendControlFrame(messageCode, commandCode, operationCode, payload, expectedAckPayload, label) {
+  sendControlFrame(commandCode, operationCode, payload, expectedAckPayload, label) {
     // Send one control command and resolve when a matching protocol-level acknowledgement arrives.
     // If expectedAckPayload is null/undefined, resolve with whatever payload the response carries.
     if (!this.dev || !this.sp || !this.sp.isOpen) {
@@ -628,7 +686,7 @@ class DigiBabel {
     const payloadBuffer = normalizePayload(payload)
   const allowAnyAckPayload = expectedAckPayload == null
   const expectedAckBuffer = allowAnyAckPayload ? null : normalizePayload(expectedAckPayload)
-    const data = buildFrame(messageCode, commandCode, operationCode, payloadBuffer)
+    const data = buildFrame(commandCode, operationCode, payloadBuffer)
     if (this.debugRawHex) {
       const port = this.getPort()
       const ts = (Date.now() / 1000).toFixed(3)
@@ -646,7 +704,6 @@ class DigiBabel {
       // Track the expected response shape to match in parseFrame().
       this.pendingControlAck = {
         label,
-        messageCode,
         commandCode,
         operationCode,
         allowAnyAckPayload,
@@ -683,13 +740,12 @@ class DigiBabel {
     })
   }
 
-  handleControlAck(frameMessageCode, frameCommandCode, frameOperationCode, payload) {
+  handleControlAck(frameCommandCode, frameOperationCode, payload) {
     // Match an incoming non-tag response against the currently pending command acknowledgement.
     const pending = this.pendingControlAck
     if (!pending) return false
 
-    if (frameMessageCode !== pending.messageCode ||
-        frameCommandCode !== pending.commandCode ||
+    if (frameCommandCode !== pending.commandCode ||
         frameOperationCode !== pending.operationCode) {
       return false
     }
@@ -785,11 +841,11 @@ class DigiBabel {
     this.reconfiguring = true
     try {
       // Stop detections while the RF module is reconfigured and reset, then resume.
-      await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE,
+      await this.sendControlFrame(DET_OFF_CMD_CODE, CMD_OP_CODE,
         Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
       await this.configureFromStore()
       if (!this.dev || !this.sp?.isOpen) return
-      await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE,
+      await this.sendControlFrame(DET_ON_CMD_CODE, CMD_OP_CODE,
         Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
     } catch (err) {
       if (!this.dev || this.dev.state?.startsWith("err")) return
@@ -804,12 +860,15 @@ class DigiBabel {
   async setRfParameters() {
     // Push the configured encoding and extended payload format, then reset the RF
     // module so the new parameters take effect.
+    // Nothing is latched until this write's own reset says so, and firmware with no
+    // reset command returns below without ever answering one.
+    this.resetLatchedAck = false
     const payload = buildRfParamsPayload(this.encoding, this.extendedPayload)
     const label = `RF parameters set (${this.encoding} encoding, extended payload ` +
                   `${this.extendedPayload ? 'enabled' : 'disabled'})`
 
     // The device acknowledges this command by echoing the request payload verbatim.
-    await this.sendControlFrame(CMD_MSG_CODE, RF_PARAMS_CMD_CODE, CMD_OP_CODE,
+    await this.sendControlFrame(RF_PARAMS_CMD_CODE, CMD_OP_CODE,
                                 payload, payload, label)
 
     // Reset the RF module, which is what actually latches the new parameters.
@@ -827,7 +886,7 @@ class DigiBabel {
     // Accept either acknowledgement form (see RF_MODULE_RESET_ACK_PL). Anything else
     // is logged rather than thrown, so an unrecognised but harmless ack doesn't fail
     // device init after the parameters have already been written.
-    const ack = await this.sendControlFrame(CMD_MSG_CODE, RF_MODULE_RESET_CODE, CMD_OP_CODE,
+    const ack = await this.sendControlFrame(RF_MODULE_RESET_CODE, CMD_OP_CODE,
                                             Buffer.from([RF_MODULE_RESET_PL]), null,
                                             'RF module reset')
     const ackOk = (ack.length === 1 && ack[0] === RF_MODULE_RESET_ACK_PL) || ack.equals(payload)
@@ -837,14 +896,117 @@ class DigiBabel {
                   `${RF_MODULE_RESET_ACK_PL.toString(16).toUpperCase()} or ${payload.toString('hex').toUpperCase()})`)
     }
     
-    if (this.fwVersion == 1 && ack[0] === RF_MODULE_RESET_ACK_PL) {
-      this.fwVersion = 1.1
-      console.log(`Updating digibabel firmware version to ${this.fwVersion}`)
-      this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
+    // A 0xFE acknowledgement is the only signal any firmware gives that the reset
+    // latches new RF parameters by itself. The length check matters: an echo of the RF
+    // parameters is also a valid ack, and judging it by its first byte alone would
+    // misread any future payload that happens to start 0xFE.
+    if (ack.length === 1 && ack[0] === RF_MODULE_RESET_ACK_PL) {
+      this.resetLatchedAck = true
+      this.setFwVersion(FW_VERSION_RESET_LATCHES, 'it acknowledged the RF module reset')
     }
 
     // Give the RF module time to come back up before sending further commands.
     await delay(RF_MODULE_RESET_SETTLE_MS)
+  }
+
+  // Tell the dashboard which firmware this receiver appears to be running.
+  announceFwVersion(why) {
+    console.log(`DigiBabel port ${this.getPort()}: firmware version ${this.fwVersion} (${why})`)
+    this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
+  }
+
+  // The one place the inferred firmware version is raised, and the one place a raise is
+  // announced. It only ever rises: every signal that lifts it is positive proof that the
+  // receiver answers a particular command, while no signal proves the absence of a
+  // feature, so a later unrecognised reply must not undo what a recognised one settled.
+  setFwVersion(version, why) {
+    if (!(version > this.fwVersion)) return false
+    this.fwVersion = version
+    this.announceFwVersion(why)
+    return true
+  }
+
+  // The firmware version a receiver of a known model must be reporting, so that one
+  // whose RF parameters are left alone still gets a device type label.
+  //
+  // DBU-1a is proof of FW_VERSION_RESET_LATCHES: that model is only ever concluded from
+  // a 0xFE reset acknowledgement on a receiver not showing the factory serial number.
+  //
+  // DBU-1 maps to FW_VERSION_READ_CFG, which is a statement about the label rather than
+  // about the firmware. rfParametersLatched() distrusts a 0xFE ack from a factory-serial
+  // receiver, so a DBU-1 may well answer 0xFE and still be a DBU-1; reporting 1.1 for it
+  // would put "DigiBabel-1a" against a DBU-1. The model wins here, as it does elsewhere.
+  fwVersionForModel(model) {
+    if (model === Store.MODEL_DBU1A) return FW_VERSION_RESET_LATCHES
+    if (model === Store.MODEL_DBU1) return FW_VERSION_READ_CFG
+    return null
+  }
+
+  // Ask the receiver which firmware it is running without writing any RF parameters, by
+  // sending the RF module reset on its own and reading the acknowledgement.
+  //
+  // A bare reset re-latches whatever the receiver already holds in its RF parameter
+  // registers, so the caller must first have established that those registers hold the
+  // configuration this port wants -- see resolveFwVersion(). Nothing is written and
+  // nothing is recorded here, so a failure costs only the device type label: it is
+  // logged, never thrown.
+  async probeRfVersion() {
+    // Firmware with no READ_CFG has no RF module reset command either.
+    if (this.fwVersion < FW_VERSION_READ_CFG) return
+    if (!this.dev || !this.sp || !this.sp.isOpen) return
+    try {
+      const ack = await this.sendControlFrame(RF_MODULE_RESET_CODE, CMD_OP_CODE,
+                                              Buffer.from([RF_MODULE_RESET_PL]), null,
+                                              'RF module reset (firmware version probe)')
+      if (ack.length === 1 && ack[0] === RF_MODULE_RESET_ACK_PL) {
+        this.setFwVersion(FW_VERSION_RESET_LATCHES, 'it acknowledged a bare RF module reset')
+        // The same inference rfParametersLatched() makes, and sound here because
+        // resolveFwVersion() only reaches a probe for a receiver that is not showing the
+        // factory serial number. Recording it stops this probe happening again.
+        if (this.model === Store.MODEL_UNKNOWN) this.model = Store.MODEL_DBU1A
+      } else {
+        // Deliberately not read as proof of a DBU-1. A receiver being configured answers
+        // this command by echoing the RF parameters just written to it, and there is no
+        // capture of what it echoes when nothing was written, so an unrecognised reply
+        // here settles nothing. The model stays unknown and is probed again next time.
+        console.log(`DigiBabel port ${this.getPort()}: firmware version probe answered ` +
+                    `${ack.toString('hex').toUpperCase()}, which settles nothing; leaving ` +
+                    `the version at ${this.fwVersion}`)
+      }
+      // The reset was still a reset, so give the RF module time to come back up.
+      await delay(RF_MODULE_RESET_SETTLE_MS)
+    } catch (err) {
+      console.log(`DigiBabel port ${this.getPort()}: firmware version probe failed ` +
+                  `(${err.message}); leaving the version at ${this.fwVersion}`)
+    }
+  }
+
+  // Settle the firmware version for a receiver whose RF parameters are being left alone.
+  //
+  // The version is otherwise only ever discovered as a side effect of writing those
+  // parameters, because the RF module reset acknowledgement is the only signal that
+  // tells 1.1 apart from 1. Skipping the write therefore used to leave a known DBU-1a
+  // reporting version 1, which dashboard.js renders as the device type "DigiBabel-1".
+  //
+  // The model recorded in the store already carries this, so the ordinary case costs no
+  // device traffic at all. The probe is the fallback for a record that cannot say, which
+  // a record written by this module never is -- configureFromStore() resolves the model
+  // from the reset acknowledgement before recording it -- so in practice the probe is
+  // reached only for a hand-edited or pre-store digibabel.json.
+  async resolveFwVersion({ safeToProbe }) {
+    const fromModel = this.fwVersionForModel(this.model)
+    if (fromModel != null) {
+      this.setFwVersion(fromModel, `its stored record says it is a ${this.model}`)
+      return
+    }
+    if (!safeToProbe) {
+      console.log(`DigiBabel port ${this.getPort()}: ${Store.serialText(this.serial)} is of an ` +
+                  `unrecorded model, but it is holding RF parameters it has not started using, ` +
+                  `so its firmware version cannot be probed without latching them; reporting ` +
+                  `version ${this.fwVersion}`)
+      return
+    }
+    await this.probeRfVersion()
   }
 
 
@@ -864,15 +1026,22 @@ class DigiBabel {
   // order:
   //   - the factory serial number means a DBU-1, which never picks up new parameters
   //     without a power cycle however it answers the reset
-  //   - otherwise the RF module reset acknowledgement: 0xFE means the reset latched them
-  //     (recorded as firmware 1.1 by setRfParameters, the DBU-1a behaviour), while an
-  //     echo of the RF parameters means it did not
+  //   - otherwise the RF module reset acknowledgement this write actually got: 0xFE
+  //     means the reset latched them (the DBU-1a behaviour), while an echo of the RF
+  //     parameters means it did not
   // A factory-serial receiver that does acknowledge with 0xFE is a disagreement between
   // the two, and the serial wins: asking for a power cycle that wasn't needed costs one
   // unplug, while skipping one that was needed leaves the receiver quietly collecting
   // detections at the wrong bit rate.
+  //
+  // This reads resetLatchedAck, not fwVersion, for the same reason. A receiver already
+  // known to be a DBU-1a has its version label recovered from the store without any
+  // reset taking place (see resolveFwVersion), and letting that stand in for an
+  // acknowledgement would invert the bias above: a later write whose reset went
+  // unanswered would be recorded as latched on the strength of what the receiver did
+  // last time it was asked.
   rfParametersLatched() {
-    const latchedAck = this.fwVersion >= 1.1
+    const latchedAck = this.resetLatchedAck
     if (this.serial !== Store.FACTORY_SERIAL) return latchedAck
     if (latchedAck) {
       console.log(`DigiBabel port ${this.getPort()}: receiver reports the factory serial ` +
@@ -931,7 +1100,7 @@ class DigiBabel {
   // Returns the serial it reports, or null when it answers with something that carries
   // none -- firmware with no read-config support echoes the command back instead.
   async readReportedSerial() {
-    const payload = await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, READ_CFG_OP_CODE,
+    const payload = await this.sendControlFrame(DET_ON_CMD_CODE, READ_CFG_OP_CODE,
                                                 Buffer.from([READ_CFG_PL]), null,
                                                 'read detection settings')
     if (payload.length !== 6) {
@@ -982,7 +1151,7 @@ class DigiBabel {
     this.reconfiguring = true
     try {
       // Quiet the receiver while it is re-serialled, as every other control sequence does.
-      await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE,
+      await this.sendControlFrame(DET_OFF_CMD_CODE, CMD_OP_CODE,
         Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
 
       // Any acknowledgement payload is accepted: what one looks like is not documented.
@@ -991,7 +1160,7 @@ class DigiBabel {
       // message below has to cover both "said nothing" and "said no". The reply itself is
       // in the log and in the developer-mode message panel either way.
       try {
-        const ack = await this.sendControlFrame(CMD_MSG_CODE, SET_SERIAL_CMD_CODE, CMD_OP_CODE,
+        const ack = await this.sendControlFrame(SET_SERIAL_CMD_CODE, CMD_OP_CODE,
                                                 buildSetSerialPayload(newSerial), null, label)
         console.log(`DigiBabel port ${port}: ${label} answered ` +
                     (ack.length > 0 ? `0x${ack.toString('hex').toUpperCase()}` : 'with an empty payload'))
@@ -1038,7 +1207,7 @@ class DigiBabel {
       // receiver for other command sequences.
       try {
         if (this.dev && this.sp?.isOpen) {
-          await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE,
+          await this.sendControlFrame(DET_ON_CMD_CODE, CMD_OP_CODE,
             Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
         }
       } catch (e) {
@@ -1144,7 +1313,7 @@ class DigiBabel {
 
     const label = `developer command 0x${hex8(commandCode)}/0x${hex8(operationCode)}`
     try {
-      const ack = await this.sendControlFrame(CMD_MSG_CODE, commandCode, operationCode,
+      const ack = await this.sendControlFrame(commandCode, operationCode,
                                               payloadBuffer, null, label)
       this.reportResult("digibabelCmdResult", ack.length > 0
         ? `${label}: answered 0x${ack.toString('hex').toUpperCase()}`
@@ -1225,6 +1394,14 @@ class DigiBabel {
     if (rec && !conflict && Store.sameConfig(rec.applied, wanted)) {
       console.log(`DigiBabel port ${port}: ${this.model} ${Store.serialText(this.serial)} ` +
                   `already runs ${describe}; leaving its RF parameters alone`)
+      // Nothing is being written, so the RF module reset that would otherwise reveal the
+      // firmware version never happens; recover it from the record, or probe for it.
+      // Whether a probe is safe turns on the receiver's RF parameter registers holding
+      // what this port wants: they hold `configured`, which a write that was
+      // acknowledged but not latched leaves ahead of `applied`. noteMatches() below
+      // erases that difference, so it has to be read first.
+      await this.resolveFwVersion({ safeToProbe: !store.powerCyclePending(this.serial) })
+      // After resolveFwVersion(), which may have settled the model.
       store.noteSeen(this.serial, { model: this.model, port })
       // Clear anything left outstanding: the receiver runs what the port asks for, even
       // if that is because a setting was changed and then changed back.
@@ -1275,33 +1452,34 @@ class DigiBabel {
       if (!this.dev || !this.sp || !this.sp.isOpen) return
       try {
         // Disable detection forwarding first to avoid receiving detections while changing other settings.
-        await this.sendControlFrame(CMD_MSG_CODE, DET_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
+        await this.sendControlFrame(DET_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([DET_OFF_ACK_PL]), 'detection forwarding disable')
         // Request current DigiBabel config. Older firmware echoes the command back (1-byte payload)
         // instead of returning the 6-byte config; treat that as firmware v0 and continue.
         try {
-          const cfgPayload = await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, READ_CFG_OP_CODE, Buffer.from([READ_CFG_PL]), null, 'read detection settings')
+          const cfgPayload = await this.sendControlFrame(DET_ON_CMD_CODE, READ_CFG_OP_CODE, Buffer.from([READ_CFG_PL]), null, 'read detection settings')
           if (cfgPayload.length === 6) {
             // The serial number is the only thing in this response that identifies the
             // receiver, and it is what the configuration store is keyed on.
             this.serial = this.logReadConfigPayload(cfgPayload)
-            this.fwVersion = 1
-            console.log(`DigiBabel port ${this.getPort()}: READ_CFG returned ${cfgPayload.length} byte(s); treating as firmware v1`)
+            this.setFwVersion(FW_VERSION_READ_CFG,
+                              `READ_CFG returned ${cfgPayload.length} bytes`)
           } else {
             console.log(`DigiBabel port ${this.getPort()}: READ_CFG returned ${cfgPayload.length} byte(s); treating as firmware v0`)
           }
         } catch (cfgErr) {
           console.log(`DigiBabel port ${this.getPort()}: READ_CFG failed (${cfgErr.message}); treating as firmware v0`)
         }
-        this.matron.emit("digibabelRadioVersion", { port: this.getPort(), version: `${this.fwVersion}` })
-        console.log(`DigiBabel port ${this.getPort()}: firmware version ${this.fwVersion}`)
+        // setFwVersion() has already announced anything it recognised. Firmware that
+        // answered nothing still needs a device type label, so announce that too.
+        if (this.fwVersion === FW_VERSION_NONE) this.announceFwVersion('READ_CFG not supported')
         // Bring the encoding and extended payload format into line with what this port
         // is configured for. Writing them resets the RF module, which is what makes them
         // take effect on a DBU-1a; a DBU-1 needs a power cycle, so it gets flagged.
         await this.configureFromStore({ fresh: true })
         // Disable LED blinking to maximize detection rate, as suggested by Lotek.
-        await this.sendControlFrame(CMD_MSG_CODE, LED_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([LED_OFF_ACK_PL]), 'LED disable')
+        await this.sendControlFrame(LED_OFF_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([LED_OFF_ACK_PL]), 'LED disable')
         // Re-enable detection forwarding
-        await this.sendControlFrame(CMD_MSG_CODE, DET_ON_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
+        await this.sendControlFrame(DET_ON_CMD_CODE, CMD_OP_CODE, Buffer.from([CMD_PL]), Buffer.from([DET_ON_ACK_PL]), 'detection forwarding enable')
         
         if (!this.dev) return
         const port = this.getPort()
@@ -1334,19 +1512,18 @@ class DigiBabel {
         this.buffer = this.buffer.slice(startIdx)
       }
       
-      // Check if we have enough data for the header (1 start + 4 header bytes)
-      if (this.buffer.length < 5) {
+      // Check if we have enough data for the header: start(1) + length(2) + codes(2)
+      if (this.buffer.length < PAYLOAD_OFFSET) {
         break // Need more data
       }
       
-      // Parse header
-      const length = this.buffer[1]
-      const messageCode = this.buffer[2]
-      const commandCode = this.buffer[3]
-      const operationCode = this.buffer[4]
+      // Parse header. The length field is two bytes LSB first, the same as in a command.
+      const length = this.buffer.readUInt16LE(1)
+      const commandCode = this.buffer[COMMAND_CODE_OFFSET]
+      const operationCode = this.buffer[OPERATION_CODE_OFFSET]
       
-      // Calculate total frame length: start(1) + header(4) + payload(length) + crc(2) + stop(1)
-      const frameLength = 1 + 4 + length + 2 + 1
+      // Calculate total frame length: start(1) + length(2) + codes(2) + payload + crc(2) + stop(1)
+      const frameLength = length + FRAME_OVERHEAD
       
       if (this.buffer.length < frameLength) {
         break // Need more data
@@ -1356,12 +1533,12 @@ class DigiBabel {
       const frame = this.buffer.slice(0, frameLength)
 
       // Parse frame before consuming it; on invalid frame, advance only one byte to resync.
-      const ok = this.parseFrame(frame, length, messageCode, commandCode, operationCode)
+      const ok = this.parseFrame(frame, length, commandCode, operationCode)
       this.buffer = this.buffer.slice(ok ? frameLength : 1)
     }
   }
 
-  parseFrame(frame, length, messageCode, commandCode, operationCode) {
+  parseFrame(frame, length, commandCode, operationCode) {
     // Validate one complete frame and dispatch either ACK responses or tag detections.
     const port = this.getPort()
 
@@ -1376,28 +1553,35 @@ class DigiBabel {
     this.logFrame('received', frame)
 
     // Extract payload and CRC
-    const payload = frame.slice(5, 5 + length)
-    const crcBytes = frame.slice(5 + length, 5 + length + 2)
+    const payload = frame.slice(PAYLOAD_OFFSET, PAYLOAD_OFFSET + length)
+    const crcBytes = frame.slice(PAYLOAD_OFFSET + length, PAYLOAD_OFFSET + length + 2)
     const crcReceived = (crcBytes[0] << 8) | crcBytes[1]
     
-    // Compute CRC over from command code to end of payload using init=0x0000
-    const core = frame.slice(2, 5 + length)
+    // Compute the CRC from the command code to the end of the payload using init=0x0000:
+    // everything between the length field and the CRC, the region buildFrame covers too.
+    const core = frame.slice(COMMAND_CODE_OFFSET, PAYLOAD_OFFSET + length)
     const crcComputed = calcCrc16(core, 0, 0)
     
     if (crcReceived !== crcComputed) {
+      // Whether the receiver's own CRC takes in the length field is not documented. If it
+      // does, every frame mismatches and this is the value that would have matched, so
+      // report it rather than leaving a mismatch ambiguous.
+      const crcWithLength = calcCrc16(frame.slice(1, PAYLOAD_OFFSET + length), 0, 0)
+      const altCrc = ` (including the length field it would be ` +
+                     `0x${crcWithLength.toString(16).toUpperCase()})`
       if (commandCode === TAG_DETECTION_CMD) {
         // USB-level CRC failed, so this detection is ignored and never emitted as gotTag.
         console.log(`Discarded DigiBabel detection on port ${port} due to USB CRC mismatch: ` +
-                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}, core=${core.toString('hex').toUpperCase()}`)
+                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}${altCrc}, core=${core.toString('hex').toUpperCase()}`)
       } else {
         console.log(`CRC mismatch in DigiBabel frame on port ${port}: ` +
-                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}, core=${core.toString('hex').toUpperCase()}`)
+                    `received 0x${crcReceived.toString(16).toUpperCase()}, computed 0x${crcComputed.toString(16).toUpperCase()}${altCrc}, core=${core.toString('hex').toUpperCase()}`)
       }
       return false
     }
 
     // Resolve any in-flight control-command acknowledgement before generic handling.
-    if (this.handleControlAck(messageCode, commandCode, operationCode, payload)) {
+    if (this.handleControlAck(commandCode, operationCode, payload)) {
       return true
     }
     
@@ -1409,7 +1593,7 @@ class DigiBabel {
       console.log(`DigiBabel response on port ${port}: ` +
                   `cmd=0x${commandCode.toString(16).toUpperCase().padStart(2, '0')}, ` +
                   `op=0x${operationCode.toString(16).toUpperCase().padStart(2, '0')}, ` +
-                  `payload=${payload.toString(16).toUpperCase()}`)
+                  `payload=${payload.toString('hex').toUpperCase()}`)
     }
 
     return true
