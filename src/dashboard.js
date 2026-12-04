@@ -438,20 +438,6 @@ class Dashboard {
             dynamic: { label: `devices/${port}/mode` },
         })
 
-        // Row 3, DigiBabel only: anything the receiver needs a person to do. Normally
-        // published as an empty string, which renders as nothing; it only appears when
-        // the receiver is waiting on a power cycle or shares its serial number with
-        // another one. A full-width label, so it reads as a sentence and pushes nothing
-        // else off the 6-column row.
-        if (isDigiBabel) {
-            innerWidgets.push({
-                kind: "Label", cols: 6,
-                static: { justify: "left", size: "85%" },
-                dynamic: { label: `devices/${port}/digibabel_status`,
-                           color: `devices/${port}/digibabel_status_color` },
-            })
-        }
-
         // Config controls (toggles/dropdowns) are collected here and shown in a "Config"
         // pop-up button rather than laid out directly in the device panel.
         const configWidgets = []
@@ -524,6 +510,23 @@ class Dashboard {
             innerWidgets.push({
                 kind: "PopupButton", cols: 2,
                 static: { title: "Config", icon: "cog", color: "grey-darken-1", widgets: configWidgets },
+            })
+        }
+
+        // Row 3, DigiBabel only: anything the receiver needs a person to do. Normally
+        // published as an empty string, which renders as nothing; it only appears when
+        // the receiver is waiting on a power cycle or shares its serial number with
+        // another one. A full-width label, so it reads as a sentence. It is pushed last,
+        // after the Config button: DynamicPanel is a 6-column CSS grid, so a cols:6 child
+        // can never share a row with anything. Pushed any earlier it would bump the
+        // Config button onto a row of its own, which is how DigiBabel panels ended up
+        // taller than the FunCube/AirSpy/RTL ones.
+        if (isDigiBabel) {
+            innerWidgets.push({
+                kind: "Label", cols: 6,
+                static: { justify: "left", size: "85%" },
+                dynamic: { label: `devices/${port}/digibabel_status`,
+                           color: `devices/${port}/digibabel_status_color` },
             })
         }
 
