@@ -1,6 +1,45 @@
 // Enpi class: interface with environmental sensor
 var Fs = require("fs")
 
+// Lifecycle states published to the dashboard as `enpi/state` (aggregated over the data
+// sensors) and as `enpi/<sensor>/state`. A station with nothing plugged in must not look
+// busy: only a sensor that has actually answered counts as "active", and both the uploader
+// and AWS provisioning run only while something is active.
+//   active  - a device answered and real readings are being written
+//   pending - the sensor script is running but has not yet said what it found
+//   error   - the script failed, or a sensor reported a fault
+//   no-dev  - the script ran and found no device attached
+//   off     - the sensor is switched off in enpi-config.json
+// Listed most significant first: the aggregate is the first of these that any data sensor is
+// currently in, so one working sensor is enough to make the station active.
+const STATE_PRECEDENCE = ["active", "pending", "error", "no-dev", "off"]
+
+// How long to wait before re-running a sensor script that exited. A script that reported no
+// device is re-probed slowly: the air sensors (BME280/BMP280 on I2C, PMS5003 on a bit-banged
+// UART) produce no udev event, so polling is the only way to notice one plugged in later. A
+// script that crashed backs off 30, 60, 120, 240 s up to the same probe interval, on the
+// chance the failure was transient.
+const PROBE_SECS = 300
+const RETRY_SECS = 30
+
+// Map a raw status line from a sensor script onto a lifecycle state.
+function stateFromStatus(status) {
+    if (!status) return "pending"
+    const s = String(status)
+    if (s === "off") return "off"
+    if (s === "starting") return "pending"
+    // enpi-air.py reports a bare "no-dev" only when none of its three sensors answered.
+    // "no-dev-pms5003" and "no-dev-bme-bmp" mean part of the board did answer, so real
+    // readings are still being written and the sensor counts as active.
+    if (s === "no-dev") return "no-dev"
+    if (s.startsWith("no-dev-")) return "active"
+    // Uploader faults: no-network, no-bucket, no-secrets, no-data-dir, no-s3-connection,
+    // not-provisioned, auth-error, error.
+    if (s.startsWith("no-") || s === "not-provisioned" || s.includes("error")) return "error"
+    if (s.startsWith("connected") || s === "detected" || s === "done") return "active"
+    return "pending"
+}
+
 class Enpi {
     constructor(matron, prog) {
         this.matron = matron
@@ -9,6 +48,7 @@ class Enpi {
         this.quitting = false
         this.provisioned = false
         this.inetOK = false
+        this.state = null       // aggregate state last published as `enpi/state`
 
         this.lat = null
         this.lon = null
@@ -33,23 +73,27 @@ class Enpi {
         matron.on("devRemoved", (dev) => this.devRemoved(dev))
         
         
+        // Publish every sensor's switch position and initial state before anything runs, so
+        // the dashboard never shows an unset topic, then start the data sensors that are on.
+        // The uploader is deliberately not started here: syncUpload() starts it once a sensor
+        // reports that a device actually answered.
         for (const sensor in this.sensors) {
-            if (this.sensors[sensor].active) {
-                if (!this.sensors[sensor].configured) this.configure( sensor )
-                this.matron.emit(`enpi_${sensor}_toggle`, 'on')
-            } else {
-                this.matron.emit(`enpi_${sensor}_status`, 'off')
-                this.matron.emit(`enpi_${sensor}_toggle`, 'off')
-            }
+            const s = this.sensors[sensor]
+            this.matron.emit(`enpi_${sensor}_toggle`, s.active ? 'on' : 'off')
+            this.setStatus(sensor, s.active ? 'starting' : 'off')
+        }
+        for (const sensor of this.dataSensors()) {
+            if (this.sensors[sensor].active) this.start(sensor)
         }
 
         this.matron.emit(`enpi_upload_config_status`, false)
         //setTimeout(()=>this.provision(),1000)
         this.matron.on("netInet", (status)=>{
             this.inetOK = status === "OK"
-            const anySensorActive = Object.entries(this.sensors)
-                .some(([name, s]) => name !== "upload" && s.active)
-            if (this.inetOK && anySensorActive) this.provision()
+            // Only provision a station that has a sensor attached; a bare station should make
+            // no AWS calls at all. The other ordering (internet first, sensor later) is
+            // handled by updateState().
+            if (this.inetOK && this.anyDeviceDetected()) this.provision()
         })
 
         this.getSoftwareVersion()
@@ -62,15 +106,12 @@ class Enpi {
     devRemoved(dev) {
         if (dev?.attr?.radio == "none" && dev?.attr?.type == "SQM-LU") {
             this.toggle("light", "off")
-            this.matron.emit("enpi_light_toggle", "off")
         }
     }
     devAdded(dev) {
         if (dev?.attr?.radio == "none" && dev?.attr?.type == "SQM-LU") {
-            setTimeout(() => {
-                this.toggle("light", "on")
-                this.matron.emit("enpi_light_toggle", "on")
-            }, 1000)
+            // Give the udev rule a moment to create /dev/ttySQM0 before the script opens it.
+            setTimeout(() => this.toggle("light", "on"), 1000)
         }
     }
     saveConfig() {
@@ -97,11 +138,107 @@ class Enpi {
         console.log(`enpi-upload: read log text (${text.length} lines)`)
     }
     
+    // The sensors that report on a piece of hardware. `upload` is excluded everywhere a
+    // device is being counted: its status describes the network and the S3 bucket, so letting
+    // it in would make a station with nothing attached look active.
+    dataSensors() {
+        return Object.keys(this.sensors).filter(name => name !== "upload")
+    }
+
+    // True once at least one data sensor has answered. This, not the config `active` flags,
+    // gates writing files, uploading, and AWS provisioning.
+    anyDeviceDetected() {
+        return this.state === "active"
+    }
+
+    // Single funnel for every sensor status line: publishes the raw status, derives the
+    // lifecycle state from it, and keeps the aggregate `enpi/state` and the uploader in step.
+    setStatus(sensorName, status) {
+        const s = this.sensors[sensorName]
+        if (!s) return
+        // Remember whether the script itself ever said anything; "starting" and "off" are
+        // ours, not the script's, so they don't count. See childDied().
+        if (status !== "starting" && status !== "off") s.reportedStatus = true
+        s.status = status
+        this.matron.emit(`enpi_${sensorName}_status`, status)
+
+        const state = stateFromStatus(status)
+        if (state === "active") s.errorCount = 0
+        if (s.state !== state) {
+            s.state = state
+            console.log(`enpi-${sensorName}: state -> ${state} (${status})`)
+            this.matron.emit("enpi_sensor_state", sensorName, state)
+        }
+        this.updateState()
+        // syncUpload() stops and starts `upload` itself, so don't re-enter it from there.
+        if (sensorName !== "upload") this.syncUpload()
+    }
+
+    // Recompute and publish the aggregate state over the data sensors.
+    updateState() {
+        const states = this.dataSensors().map(name => this.sensors[name].state || "off")
+        const state = STATE_PRECEDENCE.find(st => states.includes(st)) || "off"
+        if (state === this.state) return
+        this.state = state
+        console.log(`enpi: state -> ${state}`)
+        this.matron.emit("enpi_state", state)
+        // A sensor that has just come up on a station that already has internet still needs
+        // provisioning; provision() is a no-op once it has succeeded.
+        if (state === "active" && this.inetOK) this.provision()
+    }
+
+    // The uploader has nothing to do until a sensor is writing files, and every run costs
+    // cellular data, so it follows the aggregate state rather than its own config flag.
+    syncUpload() {
+        const up = this.sensors.upload
+        if (!up) return
+        const wanted = this.anyDeviceDetected()
+        const running = !!(up.child || up.interval || up.restartTimer)
+        if (wanted === running) return
+        if (wanted) {
+            console.log("enpi-upload: a sensor is active, starting uploader")
+            up.active = true
+            this.start("upload")   // configures it first if this is the first run
+        } else {
+            console.log("enpi-upload: no sensor is active, stopping uploader")
+            up.active = false
+            this.stop("upload")
+        }
+        this.saveConfig()
+    }
+
+    // Seconds to wait before re-running a sensor script that exited. "no-dev" is a settled
+    // answer, so it is re-probed at the slow interval; anything else is treated as a fault
+    // and backed off exponentially up to that same interval.
+    restartDelay(s) {
+        if (s.state === "no-dev") return PROBE_SECS
+        s.errorCount = (s.errorCount || 0) + 1
+        return Math.min(RETRY_SECS * 2 ** (s.errorCount - 1), PROBE_SECS)
+    }
+
+    scheduleRestart(sensorName, delaySecs) {
+        const s = this.sensors[sensorName]
+        if (!s) return
+        this.clearRestart(sensorName)
+        s.restartTimer = setTimeout(() => {
+            s.restartTimer = null
+            if (s.active) this.start(sensorName)
+        }, delaySecs * 1e3)
+    }
+
+    clearRestart(sensorName) {
+        const s = this.sensors[sensorName]
+        if (s?.restartTimer) {
+            clearTimeout(s.restartTimer)
+            s.restartTimer = null
+        }
+    }
+
     configure( sensorName ) {
         const s = this.sensors[sensorName]
+        if (!s) return console.log(`enpi: unknown sensor ${sensorName} in config`)
         console.log(`enpi: config: ${sensorName}: ${s.script} ${s.active?"ACTIVE":"INACTIVE"}`)
         if (!s.active) return
-        if (!s) return console.log(`enpi: unknown sensor ${sensorName} in config`)
 
         this.matron.emit(`enpi_${sensorName}_toggle`, 'on')
         if (s.configured) this.stop( sensorName )
@@ -173,18 +310,27 @@ class Enpi {
 
     start(sensorName) {
         const s = this.sensors[sensorName]
-        if (!s || s.quitting || s.child) {
-            console.log(`enpi-${sensorName}: Can't start because: ${!s?"Sensor undefined":s.quitting?"Currently quitting": "Child already exists"}`)
+        if (!s) return console.log(`enpi: start: unknown sensor ${sensorName}`)
+        // Checked before s.child, because a process that has been killed but has not exited
+        // yet still has one. Starting now would just be refused and nothing would re-arm it,
+        // which is how a sensor switched off and straight back on used to stay off;
+        // childDied() picks the deferred start up instead.
+        if (s.quitting) {
+            console.log(`enpi-${sensorName}: Waiting for the old process to exit before starting`)
+            s.startAfterQuit = true
             return
         }
+        if (s.child) return console.log(`enpi-${sensorName}: Already running`)
         if (!s.configured) {
             console.log(`enpi-${sensorName}: Not yet configured.`)
             return this.configure( sensorName )
         }
 
         console.log("Enpi: Starting", this.CMD_PATH, `${this.prog}/${s.script}`)
-        
-        this.matron.emit(`enpi_${sensorName}_status`, 'starting')
+
+        this.clearRestart(sensorName)
+        s.reportedStatus = false
+        this.setStatus(sensorName, 'starting')
         s.child = ChildProcess.spawn(this.CMD_PATH, [`${this.prog}/${s.script}`], { env: this.CMD_ENV })
             .on("exit", () => this.childDied(sensorName))
             .on("kill", () => this.childDied(sensorName))
@@ -201,7 +347,7 @@ class Enpi {
                     const data = JSON.parse(line)
                     if (data[0] == "status") {
                         console.log(`enpi-${sensorName}: status:`, data[1])
-                        this.matron.emit(`enpi_${sensorName}_status`, data[1])
+                        this.setStatus(sensorName, data[1])
                     } else {
                         console.log(`enpi-${sensorName}: got data:`, line)
                         this.matron.emit(`enpi_${sensorName}_gotData`, data)
@@ -233,39 +379,55 @@ class Enpi {
     stop(sensorName) {
         console.log(`enpi-${sensorName}: Quitting sensor process...`)
         const s = this.sensors[sensorName]
+        this.clearRestart(sensorName)
         if (s?.interval) {
             console.log(`enpi-${sensorName}: Clearing interval`)
             clearInterval(s.interval)
+            // Cleared handles must not be left behind: syncUpload() reads s.interval to tell
+            // whether the uploader's timer is still running.
+            s.interval = null
         }
         if (!s || !s.child) {
-            this.matron.emit(`enpi_${sensorName}_status`, "off")
+            this.setStatus(sensorName, "off")
             console.log(`enpi-${sensorName}: Sensor process already inactive`)
             return
         }
         s.quitting = true
-        s.restarting = false
+        s.startAfterQuit = false
         s.child.kill()
-        this.matron.emit(`enpi_${sensorName}_status`, "off")
+        this.setStatus(sensorName, "off")
     }
 
     childDied(sensorName) {
-        console.log(`enpi-${sensorName}.py exited`)
         const s = this.sensors[sensorName]
         if (!s) return
+        console.log(`enpi-${sensorName}.py exited`)
         s.child = null
-        if (s.intervalSecs > 0) {
-            console.log(`enpi-${sensorName}.py exited as expected.`)
-        } else if (!s.quitting) {
-            if (!s.restarting) {
-                console.log(`enpi-${sensorName}.py exited unexpectedly! Attempting to restart...`)
-                s.restarting = true
-                this.configure( sensorName )
-            } else {
-                console.log(`enpi-${sensorName}.py exited unexpectedly, again! Not going to attempt restarting again.`)
-                s.restarting = false
-            }
-        }
+        const wasQuitting = s.quitting
         s.quitting = false
+
+        // A script that exited without printing a single status line told us nothing about
+        // the hardware. Say so, rather than leaving a stale "starting" on the dashboard for
+        // the rest of the station's uptime.
+        if (!wasQuitting && !s.reportedStatus) this.setStatus(sensorName, "error")
+
+        // A start was requested while this process was still shutting down.
+        if (s.startAfterQuit) {
+            s.startAfterQuit = false
+            if (s.active) return this.start(sensorName)
+        }
+
+        if (!s.active) return
+        if (s.intervalSecs > 0) {
+            // A timed one-shot (the uploader); its interval will run it again.
+            console.log(`enpi-${sensorName}.py exited as expected.`)
+            return
+        }
+
+        // Re-run on the probe/backoff schedule for whatever the script last reported.
+        const delay = this.restartDelay(s)
+        console.log(`enpi-${sensorName}: re-running in ${delay}s (state=${s.state})`)
+        this.scheduleRestart(sensorName, delay)
     }
     quit() {
         for (const sensor of Object.keys(this.sensors)) {
@@ -362,18 +524,25 @@ class Enpi {
     }
 
     toggle(sensor, value = "off") {
-        this.sensors[sensor].active = value == "on"
-        if (!this.sensors.upload.active && Object.values(this.sensors).some( values => values.active )) {
-            if (!this.sensors.upload.configured) this.configure('upload')
-            this.sensors.upload.active = true
+        const s = this.sensors[sensor]
+        if (!s) return console.log(`enpi: toggle: unknown sensor ${sensor}`)
+        const on = value === "on"
+        s.active = on
+        // The FlexDash Toggle is a controlled widget: it only moves when the topic it is bound
+        // to changes. Without this echo the switch sticks where it was and every further click
+        // sends the same value again, so a sensor switched off could never be switched back on.
+        this.matron.emit(`enpi_${sensor}_toggle`, on ? "on" : "off")
+        if (on) {
+            s.errorCount = 0
+            this.start(sensor)   // configures the sensor first if it has not been yet
+        } else {
+            this.stop(sensor)
         }
-        if (value === "on") {
-            this.start(sensor)
-            if (this.inetOK) this.provision()
-        } else this.stop(sensor)
-        if (this.sensors.upload.active && !Object.values(this.sensors).some( values => values.active )) this.stop('upload')
+        // Whether the uploader should run follows from the sensors' states, which stop() and
+        // the scripts' own status lines keep up to date through setStatus().
+        this.syncUpload()
         this.saveConfig()
-    }   
+    }
 }
 
 

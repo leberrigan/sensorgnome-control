@@ -23,6 +23,20 @@ const ts_dir = "/data/ts"
 
 const LotekFreqs = [ 166.380, 150.100, 151.500 ]
 
+// The same three standard Lotek PPM frequencies, in the order the per-receiver Config
+// pop-up offers them, each tagged with the region that uses it. LotekFreqs above is left
+// in its own order: the cycling button on the main dashboard steps through it and
+// devPortColor() maps its indices to port colours.
+const PPM_FREQ_REGIONS = [
+    { freq: 166.380, region: "Americas" },
+    { freq: 151.500, region: "Australia & Asia" },
+    { freq: 150.100, region: "Europe & Africa" },
+]
+// Choice values are the frequency to 3 decimals, which is also the format published to
+// `PPM_FREQ_sel`, so the dropdown shows the station's current setting as selected.
+const PPM_FREQ_CHOICES = PPM_FREQ_REGIONS.map(r => r.freq.toFixed(3))
+const PPM_FREQ_LABELS  = PPM_FREQ_REGIONS.map(r => `${r.freq.toFixed(3)} MHz — ${r.region}`)
+
 // How many tags the per-tag plot will draw at once. A station can hear more tags than a
 // plot can tell apart, so the busiest are drawn and the rest left to the tally table,
 // which has room for all of them. Measuring the burst interval that makes a PPM tag worth
@@ -205,6 +219,7 @@ class Dashboard {
             'enpi_status', 'enpi_sample_rate','enpi_sample_schedule','enpi_aws_buket_name', 'enpi_upload_status',
             'enpi_upload_log','enpi_upload_gotData','enpi_update_log', 'enpi_version',
             'enpi_provisioning_status', 'enpi_provisioning_info',
+            'enpi_state', 'enpi_sensor_state',
             
             // dashboard events triggered by a message from FlexDash
             'dash_enpi_toggle','dash_enpi_sample_rate','dash_enpi_sample_schedule','dash_enpi_download',
@@ -217,7 +232,7 @@ class Dashboard {
             'dash_disable_uploads', 'dash_developer_mode',
             'dash_digibabel_ignore_tags', 'digibabelStore',
             'dash_hide_invalid_tags',
-            'dash_download_logs', 'dash_lotek_freq_change', 'dash_config_cell', 'dash_toggle_train',
+            'dash_download_logs', 'dash_ppm_freq_change', 'dash_config_cell', 'dash_toggle_train',
             'dash_remote_cmds', 'dash_detection_range', 'dash_alter_bootCount', 'dash_enable_agc',
             "dash_enpi_air_toggle", "dash_enpi_light_toggle", "dash_enpi_detection_range", "dash_enpi_secrets_file",
             'dash_enpi_update',
@@ -392,6 +407,9 @@ class Dashboard {
 
         const showFreq  = true; //isNanoBabel || isAirSpy || isFunCube || isRTL
         const showGRH   = isNanoBabel || isAirSpy || isFunCube || isRTL
+        // Lotek PPM receivers: the only ones whose tuning follows lotek_freq. DigiBabel and
+        // CTT receivers are fixed at 434 MHz and SQM is not a radio, so they get no dropdown.
+        const showLotekFreq = isNanoBabel || isAirSpy || isFunCube || isRTL
         const grhFixed  = isAirSpy   // AirSpy/AirSpyHF GRH is always on; cannot switch to VAH
         const showGain  = isAirSpy || isFunCube || isRTL  // NanoBabel has no gain control
 
@@ -442,19 +460,30 @@ class Dashboard {
         // pop-up button rather than laid out directly in the device panel.
         const configWidgets = []
 
+        // Standard Lotek PPM frequency. Full width: its region labels are long, and giving
+        // it its own row leaves the GRH/VAH and gain controls side by side below it.
+        if (showLotekFreq) {
+            configWidgets.push({
+                kind: "DropdownSelect", cols: 6, title: "Lotek frequency (applies to all PPM receivers)",
+                static: { choices: PPM_FREQ_CHOICES, labels: PPM_FREQ_LABELS, color: "white" },
+                dynamic: { value: `ppm_freq_sel` },
+                output: `dev_freq/${port}`,
+            })
+        }
+
         if (isDigiBabel) {
             // Each DigiBabel is configured independently: these toggles read and write
             // this port's own entry in acquisition.json (digibabel.ports.<port>), and a
             // change re-pushes RF parameters to this receiver only.
             configWidgets.push({
-                kind: "Toggle", cols: 2,
+                kind: "Toggle", cols: 2, title: "Payload format",
                 static: { enabled: true, show_value: true,
                           off_value: DIGIBABEL_PAYLOAD_OFF, on_value: DIGIBABEL_PAYLOAD_ON },
                 dynamic: { value: `devices/${port}/digibabel_payload` },
                 output: `digibabel_payload/${port}`,
             })
             configWidgets.push({
-                kind: "Toggle", cols: 2,
+                kind: "Toggle", cols: 2, title: "Bit rate",
                 static: { enabled: true, show_value: true,
                           off_value: DIGIBABEL_BITRATE_25, on_value: DIGIBABEL_BITRATE_100 },
                 dynamic: { value: `devices/${port}/digibabel_bitrate` },
@@ -465,12 +494,12 @@ class Dashboard {
         if (showGRH) {
             if (isNanoBabel) {
                 // NanoBabel has no VAMP pulse-detect plan and no GRH support; show fixed "NB" label
-                configWidgets.push({ kind: "Toggle", cols: 2, static: { value: "NB", enabled: false, show_value: true, on_value: "NB", off_value: "NB" } })
+                configWidgets.push({ kind: "Toggle", cols: 2, title: "Pulse detector", static: { value: "NB", enabled: false, show_value: true, on_value: "NB", off_value: "NB" } })
             } else if (grhFixed) {
-                configWidgets.push({ kind: "Toggle", cols: 2, static: { value: "GRH", enabled: false, show_value: true, on_value: "GRH", off_value: "VAH" } })
+                configWidgets.push({ kind: "Toggle", cols: 2, title: "Pulse detector", static: { value: "GRH", enabled: false, show_value: true, on_value: "GRH", off_value: "VAH" } })
             } else {
                 configWidgets.push({
-                    kind: "Toggle", cols: 2,
+                    kind: "Toggle", cols: 2, title: "Pulse detector",
                     static: { show_value: true, on_value: "GRH", off_value: "VAH" },
                     dynamic: { value: `devices/${port}/grh` },
                     output: `dev_grh/${port}`,
@@ -499,7 +528,7 @@ class Dashboard {
                 defaultVal = String(rawGain)
             }
             configWidgets.push({
-                kind: "DropdownSelect", cols: 2,
+                kind: "DropdownSelect", cols: 2, title: "Gain",
                 static: { choices, labels, value: defaultVal, color: "white" },
                 dynamic: { value: `devices/${port}/attn`, enabled: `devices/${port}/gain_enabled` },
                 output: `dev_attn/${port}`,
@@ -542,15 +571,34 @@ class Dashboard {
         FlexDash.set('device_panel_widgets', widgets)
     }
 
+    // Lotek frequency chosen in one PPM receiver's Config pop-up. The setting is
+    // station-wide, not per port: Acquisition.fix_freq() rewrites the `frequency` devParam of
+    // every plan, and find_tags is given a single nominal frequency
+    // (module_options.find_tags.params[1]), so two PPM receivers cannot sit on different
+    // Lotek frequencies. `port` is therefore only used for the log line.
     handle_dev_freq(port, freq) {
         const f = parseFloat(freq)
         if (isNaN(f) || f < 100 || f > 1000) {
             console.log(`Device port ${port}: invalid frequency value ${freq}`)
             return
         }
-        FlexDash.set(`devices/${port}/frequency`, `${f} MHz`)
-        this.matron.emit('devFreqChg', { port, freq: f })
-        console.log(`Device port ${port}: frequency set to ${f} MHz`)
+        // Every PPM receiver's dropdown shows this one value, so clicking the already
+        // selected entry on a second receiver must not restart the radios.
+        if (f === parseFloat(Acquisition.lotek_freq)) return
+        this.setLotekFreq(f, `port ${port}`)
+    }
+
+    // Persist the station-wide Lotek frequency to acquisition.json, publish it to the
+    // dashboard, and restart the radios and tag finder so they retune. Shared by the
+    // per-receiver dropdowns and the cycling button on the main dashboard.
+    setLotekFreq(f, why) {
+        Acquisition.update({ lotek_freq: f })   // config.js writes acquisition.json + fix_freq
+        // Publish now rather than waiting for tagfinder to restart and emit "lotekFreq",
+        // so the dropdowns and frequency labels move as soon as the choice is made.
+        this.handle_lotekFreq(f.toFixed(3))
+        this.devicesLogPush(`Lotek frequency → ${f.toFixed(3)} MHz (set from ${why})`)
+        this.matron.emit("lotekFreqChg", f)
+        HubMan.resetDevices()
     }
 
     handle_dev_grh(port, value) {
@@ -1276,8 +1324,12 @@ class Dashboard {
     handle_nanobabelIdentified(info) {
         const port = info.port
         FlexDash.set(`devices/${port}/type`, 'NanoBabel')
-        FlexDash.set(`devices/${port}/frequency`, "166.380 MHz")
-        FlexDash.set(`devices/${port}/color`, devPortColor('NanoBabel', 166.380))
+        // Follows the station's Lotek frequency: a NanoBabel runs on the rtlsdr plan, which
+        // fix_freq() retunes along with every other PPM receiver.
+        const nbFreq = parseFloat(Acquisition.lotek_freq)
+        const nbFreqStr = (isNaN(nbFreq) ? 166.380 : nbFreq).toFixed(3)
+        FlexDash.set(`devices/${port}/frequency`, `${nbFreqStr} MHz`)
+        FlexDash.set(`devices/${port}/color`, devPortColor('NanoBabel', nbFreqStr))
         // Probed out of DigiBabel, so the FSK mode label set at devAdded must go
         FlexDash.set(`devices/${port}/mode`, devModeLabel('NanoBabel'))
         // attr.radio is now "NanoBabel" — refresh the radio counter
@@ -1310,12 +1362,24 @@ class Dashboard {
     handle_motusUploadResult(data) { FlexDash.set('motus_upload', data) }
     handle_lotekFreq(f) {
         FlexDash.set('lotek_freq', f)
+        this.publishLotekFreqSel(f)
+        // NanoBabel is a Lotek PPM receiver too -- it runs on the rtlsdr plan, so fix_freq()
+        // retunes it -- but its attr.radio is "NanoBabel", so it needs naming here to get
+        // its frequency label updated along with the VAH/GRH receivers.
         for (const [port, dev] of Object.entries(HubMan.devs)) {
-            if (['VAH', 'GRH'].includes(dev.attr?.radio)) {
+            if (['VAH', 'GRH', 'NanoBabel'].includes(dev.attr?.radio)) {
                 FlexDash.set(`devices/${port}/frequency`, `${f} MHz`)
                 FlexDash.set(`devices/${port}/color`, devPortColor(dev.attr?.type, f))
             }
         }
+    }
+
+    // Publish the station's Lotek frequency in the exact format PPM_FREQ_CHOICES uses, so
+    // each PPM receiver's dropdown opens on the current setting. `f` arrives as a string
+    // from tagfinder and as a number from acquisition.json.
+    publishLotekFreqSel(f) {
+        const n = parseFloat(f)
+        FlexDash.set('ppm_freq_sel', isNaN(n) ? null : n.toFixed(3))
     }
     handle_dash_show_pulses(v) {
         FlexDash.set('lotek_show_pulses', v=="on" ? "on" : "off")
@@ -1339,6 +1403,10 @@ class Dashboard {
         FlexDash.set('software/developer_mode', !!config.developer_mode)
         // the developer-mode store view is gated on the flag that was just published
         this.publishKnownDevices()
+        // sync the Lotek frequency dropdown in each PPM receiver's Config pop-up. Done here
+        // as well as in handle_lotekFreq so the dropdowns are populated at startup, before
+        // the tag finder has run and reported the frequency it was given.
+        this.publishLotekFreqSel(config.lotek_freq)
         // sync the DigiBabel RF settings toggles in the device panels' Config pop-ups
         this.syncDigiBabelAll()
     }
@@ -1613,6 +1681,11 @@ class Dashboard {
     handle_enpi_version(text) {FlexDash.set('enpi/version', text || "??")}
     handle_enpi_update_log(text) {FlexDash.set('enpi/update/log', text || "??")}
     handle_enpi_provisioning_status(status) { FlexDash.set('enpi/provisioning/status', status || "??") }
+    // Aggregate enpi lifecycle state: active | pending | error | no-dev | off. "active" means
+    // a sensor has actually answered, so the station is collecting and uploading data.
+    handle_enpi_state(state) { FlexDash.set('enpi/state', state || "pending") }
+    // Per-sensor lifecycle state, same vocabulary as enpi/state.
+    handle_enpi_sensor_state(sensor, state) { FlexDash.set(`enpi/${sensor}/state`, state || "pending") }
     handle_enpi_provisioning_info(info) { FlexDash.set('enpi/provisioning/info', info || {}) }
     handle_dash_enpi_update() {Enpi.updateSoftware()}
 
@@ -2330,15 +2403,10 @@ class Dashboard {
         this.setDeployment()
     }
 
-    handle_dash_lotek_freq_change() {
-        // update the acquisition settings
+    handle_dash_ppm_freq_change() {
         let ix = LotekFreqs.indexOf(Acquisition.lotek_freq)
         ix = (ix+1) % LotekFreqs.length
-        const f = LotekFreqs[ix]
-        Acquisition.update({lotek_freq: f})
-        // restart the radios and tag finder
-        this.matron.emit("lotekFreqChg", f)
-        HubMan.resetDevices()
+        this.setLotekFreq(LotekFreqs[ix], 'dashboard button')
     }
 
     setDashCreds(creds, message) {

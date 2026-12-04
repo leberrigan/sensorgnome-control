@@ -1311,7 +1311,7 @@
       },
       "dynamic": {},
       "id": "w01745",
-      "output": "lotek_freq_change"
+      "output": "ppm_freq_change"
     },
     "w08043": {
       "kind": "PushButton",
@@ -2281,11 +2281,12 @@
     },
     "w05761": {
       "kind": "Panel",
-      "rows": 2,
+      "rows": 3,
       "cols": 3,
       "static": {
         "title": "Sensors",
         "widgets": [
+          "w10020",
           "w06518",
           "w03740"
         ]
@@ -3540,6 +3541,25 @@
         "data": "detections/tags/data"
       },
       "id": "w01295"
+    },
+    "w10020": {
+      "kind": "Stat",
+      "rows": 1,
+      "cols": 6,
+      "static": {
+        "title": "Enpi state",
+        "zoom": 0.6,
+        "color": "#000000",
+        "high_regexp": "^active$",
+        "high_color": "#2E7D32",
+        "low_regexp": "^(error|no-dev)$",
+        "low_color": "#C62828",
+        "popup_info": "Overall state of the environmental sensors:- active: a sensor is attached and returning readings; data files are being written and uploaded- pending: a sensor script is running but has not yet reported what it found- no-dev: no air or light sensor is attached; nothing is recorded or uploaded- error: a sensor script failed or a sensor reported a fault- off: both sensors are switched off"
+      },
+      "dynamic": {
+        "value": "enpi/state"
+      },
+      "id": "w10020"
     }
   },
   "grids": {
