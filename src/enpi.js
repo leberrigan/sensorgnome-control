@@ -8,19 +8,22 @@ var Fs = require("fs")
 //   active  - a device answered and real readings are being written
 //   pending - the sensor script is running but has not yet said what it found
 //   error   - the script failed, or a sensor reported a fault
-//   no-dev  - the script ran and found no device attached
+//   no-dev  - the script ran and found no device attached; the sensor has switched
+//             itself off, so this is a settled answer and not a transient one
 //   off     - the sensor is switched off in enpi-config.json
 // Listed most significant first: the aggregate is the first of these that any data sensor is
 // currently in, so one working sensor is enough to make the station active.
 const STATE_PRECEDENCE = ["active", "pending", "error", "no-dev", "off"]
 
-// How long to wait before re-running a sensor script that exited. A script that reported no
-// device is re-probed slowly: the air sensors (BME280/BMP280 on I2C, PMS5003 on a bit-banged
-// UART) produce no udev event, so polling is the only way to notice one plugged in later. A
-// script that crashed backs off 30, 60, 120, 240 s up to the same probe interval, on the
-// chance the failure was transient.
-const PROBE_SECS = 300
+// A sensor that probes and finds nothing is switched off rather than re-probed: "no device"
+// is a settled answer, and re-running the script every few minutes forever to re-learn it
+// burns power and fills the log. Plugging a device in later means switching the sensor back
+// on from the dashboard.
+//
+// A script that *crashed* is a different matter -- the failure may be transient -- so those
+// are retried with an exponential backoff of 30, 60, 120, 240 s up to MAX_RETRY_SECS.
 const RETRY_SECS = 30
+const MAX_RETRY_SECS = 300
 
 // Map a raw status line from a sensor script onto a lifecycle state.
 function stateFromStatus(status) {
@@ -57,7 +60,15 @@ class Enpi {
         this.enpiConfigFile = `${this.prog}/enpi-config.json`
         this.iotConfigFile = `${this.prog}/provisioning/iot-config.json`
         this.CMD_PATH = `${this.prog}/env/bin/python3`
-        this.CMD_ENV = { ...process.env, PYTHONUNBUFFERED: 1 } // ensure stdout is unbuffered
+        // PYTHONUNBUFFERED: status lines must reach us as they are printed, not when a
+        // pipe buffer happens to fill.
+        // BLINKA_SKIP_DEPENDENCY_CHECK: Adafruit Blinka 10 and later check their platform
+        // packages at `import board` and prompt on stdin to install whatever is missing.
+        // A service has nobody to answer that prompt, so it either hangs the sensor script
+        // or, with stdin closed, kills it during import before it can report anything.
+        // Skipping the check turns that into an ordinary ImportError, which
+        // read_bmp280.py / read_bme280.py catch and report as "error-sensor-lib".
+        this.CMD_ENV = { ...process.env, PYTHONUNBUFFERED: 1, BLINKA_SKIP_DEPENDENCY_CHECK: 1 }
         
         this.sensors = this.loadConfig(this.enpiConfigFile)
         this.iot = this.loadConfig(this.iotConfigFile)
@@ -169,6 +180,8 @@ class Enpi {
             console.log(`enpi-${sensorName}: state -> ${state} (${status})`)
             this.matron.emit("enpi_sensor_state", sensorName, state)
         }
+        // The probe came back empty. Switch the sensor off rather than re-probe forever.
+        if (state === "no-dev" && sensorName !== "upload") this.disableNoDevice(sensorName)
         this.updateState()
         // syncUpload() stops and starts `upload` itself, so don't re-enter it from there.
         if (sensorName !== "upload") this.syncUpload()
@@ -207,13 +220,28 @@ class Enpi {
         this.saveConfig()
     }
 
-    // Seconds to wait before re-running a sensor script that exited. "no-dev" is a settled
-    // answer, so it is re-probed at the slow interval; anything else is treated as a fault
-    // and backed off exponentially up to that same interval.
+    // A sensor whose script reported that nothing is attached is switched off, and the toggle
+    // is moved to match so the dashboard shows what happened. The air sensors sit on I2C and a
+    // bit-banged UART and raise no udev event, so there is no way to notice a device appearing
+    // later short of polling for it; switching the sensor on again is the documented step
+    // after plugging one in.
+    disableNoDevice(sensorName) {
+        const s = this.sensors[sensorName]
+        if (!s || !s.active) return
+        console.log(`enpi-${sensorName}: no device found, switching off`)
+        s.active = false
+        this.matron.emit(`enpi_${sensorName}_toggle`, "off")
+        // Keep the "no-dev" status rather than letting stop() overwrite it with "off": it is
+        // the reason the toggle moved, and the two together read as "looked, found nothing".
+        this.stop(sensorName, true)
+        this.saveConfig()
+    }
+
+    // Seconds to wait before re-running a script that exited. Only faults are retried now;
+    // "no device" switches the sensor off instead, so it never reaches here.
     restartDelay(s) {
-        if (s.state === "no-dev") return PROBE_SECS
         s.errorCount = (s.errorCount || 0) + 1
-        return Math.min(RETRY_SECS * 2 ** (s.errorCount - 1), PROBE_SECS)
+        return Math.min(RETRY_SECS * 2 ** (s.errorCount - 1), MAX_RETRY_SECS)
     }
 
     scheduleRestart(sensorName, delaySecs) {
@@ -331,7 +359,8 @@ class Enpi {
         this.clearRestart(sensorName)
         s.reportedStatus = false
         this.setStatus(sensorName, 'starting')
-        s.child = ChildProcess.spawn(this.CMD_PATH, [`${this.prog}/${s.script}`], { env: this.CMD_ENV })
+        s.child = ChildProcess.spawn(this.CMD_PATH, [`${this.prog}/${s.script}`],
+            { env: this.CMD_ENV, stdio: ["ignore", "pipe", "pipe"] })
             .on("exit", () => this.childDied(sensorName))
             .on("kill", () => this.childDied(sensorName))
             .on("error", () => this.childDied(sensorName))
@@ -376,7 +405,9 @@ class Enpi {
         }
     }
 
-    stop(sensorName) {
+    // keepStatus leaves the published status alone instead of replacing it with "off". Used by
+    // disableNoDevice(), where "no-dev" is the informative value and "off" would hide it.
+    stop(sensorName, keepStatus = false) {
         console.log(`enpi-${sensorName}: Quitting sensor process...`)
         const s = this.sensors[sensorName]
         this.clearRestart(sensorName)
@@ -388,14 +419,14 @@ class Enpi {
             s.interval = null
         }
         if (!s || !s.child) {
-            this.setStatus(sensorName, "off")
+            if (!keepStatus) this.setStatus(sensorName, "off")
             console.log(`enpi-${sensorName}: Sensor process already inactive`)
             return
         }
         s.quitting = true
         s.startAfterQuit = false
         s.child.kill()
-        this.setStatus(sensorName, "off")
+        if (!keepStatus) this.setStatus(sensorName, "off")
     }
 
     childDied(sensorName) {

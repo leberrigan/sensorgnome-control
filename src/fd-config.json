@@ -3554,7 +3554,7 @@
         "high_color": "#2E7D32",
         "low_regexp": "^(error|no-dev)$",
         "low_color": "#C62828",
-        "popup_info": "Overall state of the environmental sensors:- active: a sensor is attached and returning readings; data files are being written and uploaded- pending: a sensor script is running but has not yet reported what it found- no-dev: no air or light sensor is attached; nothing is recorded or uploaded- error: a sensor script failed or a sensor reported a fault- off: both sensors are switched off"
+        "popup_info": "Overall state of the environmental sensors:\n\nactive - a sensor is attached and returning readings; data files are being written and uploaded\npending - a sensor script is running but has not yet reported what it found\nno-dev - the sensor was probed, nothing was attached, and it has switched itself off. Plug a sensor in and switch it back on to use it.\nerror - a sensor script failed or a sensor reported a fault; it is retried automatically\noff - both sensors are switched off"
       },
       "dynamic": {
         "value": "enpi/state"
@@ -3618,8 +3618,8 @@
       "kind": "StdGrid",
       "title": "",
       "widgets": [
-        "w08212",
         "w05568",
+        "w08212",
         "w09262",
         "w01295",
         "w02709",
