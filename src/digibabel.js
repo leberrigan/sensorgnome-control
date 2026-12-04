@@ -55,7 +55,8 @@
 //   carries an 8-byte payload:
 //     - Byte 0:    sync word size, in bytes (1..4)
 //     - Bytes 1-4: sync word bytes, in order, zero padded out to 4 bytes
-//                  (CTT uses 0xD391, Lotek uses 0x8877)
+//                  CTT uses 0xD391, Lotek uses 0x8877, but DigiBabel also
+//                  includes the preamble AAAA for some reason.
 //     - Byte 5:    frequency deviation (device units; 0x32 = 50)
 //     - Byte 6:    bit rate (device units; 0x64 = 100, i.e. 100 kbps)
 //     - Byte 7:    extended payload format enable, 0x01 = on, 0x00 = off
@@ -175,12 +176,12 @@ const RF_SYNC_WORD_FIELD_LEN = 4 // Width of the sync word field in the payload
 // out to RF_SYNC_WORD_FIELD_LEN bytes in the payload.
 const RF_ENCODING_PARAMS = {
   [ENCODING_25]: {
-    syncWord: Buffer.from([0xD3, 0x91]),
+    syncWord: Buffer.from([0xAA, 0xAA, 0xD3, 0x91]),
     freqDeviation: 0x19,
     bitRate: 0x19,
   },
   [ENCODING_100]: {
-    syncWord: Buffer.from([0x88, 0x77]),
+    syncWord: Buffer.from([0xAA, 0xAA, 0x88, 0x77]),
     freqDeviation: 0x32,
     bitRate: 0x64,
   },

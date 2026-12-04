@@ -29,6 +29,21 @@ const LotekFreqs = [ 166.380, 150.100, 151.500 ]
 // plotting at all is ppminterval.js.
 const MAX_TAG_SERIES = 20
 
+// Detection and pulse counts are plotted as a rate rather than as the raw count per bin,
+// so that the height of the line means the same thing whichever range is showing. Which
+// rate reads honestly depends on how wide the bin is. Over the hour-wide bins of the day
+// range, per hour IS the count. Over the 10-second bins of the 5-minute range it
+// multiplies a single detection by 360, so one tag heard once draws a spike of "360/hr"
+// -- arithmetically right, and a wild extrapolation from a tenth of a minute to an hour.
+// Per minute keeps the extrapolation to something the eye can check against a 5-minute
+// window. The unit goes to the dashboard with the data (detections/rate_unit) so the
+// y-axis says which rate it is currently showing instead of claiming /hr for both.
+function rateScale(interval) {
+    return interval < 60*1000
+        ? { factor: 60*1000 / interval,   unit: '/min' }
+        : { factor: 3600*1000 / interval, unit: '/hr' }
+}
+
 // DigiBabel developer-mode protocol log: how many lines to keep per receiver, and how
 // long to batch publishes for. Sent and received frames share one list per receiver, so
 // this is a cap on rows in that receiver's panel, not on messages per direction.
@@ -2023,11 +2038,11 @@ class Dashboard {
                 .sort((a, b) => totals[b] - totals[a] || a.localeCompare(b))
                 .slice(0, MAX_TAG_SERIES)
 
-            const perHour = 3600*1000 / interval
+            const { factor } = rateScale(interval)
             const data = Array(limit)
             for (let i = 0; i < limit; i++) {
                 data[i] = [ (firstBucket + i) * interval / 1000,
-                    ...labels.map(l => counts[l][i] * perHour) ]
+                    ...labels.map(l => counts[l][i] * factor) ]
             }
             FlexDash.set('detections/tags/data', data)
             FlexDash.set('detections/tags/labels', labels)
@@ -2097,9 +2112,13 @@ class Dashboard {
         const [times, values] = tsSet[0].get(range, now)
         //console.log("Got:", values)
         const interval = TimeSeries.intervals[this.ts_ix]
+        // noise and snr are levels, rate is already per second, and the unique counts are
+        // counts of distinct tags rather than of detections: none of those is a detection
+        // rate to be rescaled. Everything else is a count per bin shown as a rate.
+        const { factor } = rateScale(interval)
         const fct = ['noise','snr','rate','unique_tags','unique_validated_tags'].includes(series)
             ? v => v
-            : v => v == null ? null : v * 3600*1000 / interval
+            : v => v == null ? null : v * factor
         const data = times.map((t, i) => [Math.floor(t/1000), fct(values[i])])
         for (let i = 1; i < tsSet.length; i++) {
             const [times, values] = tsSet[i].get(range, now)
@@ -2202,6 +2221,8 @@ class Dashboard {
             else if (intv < 2*86400) intv = Math.round(intv/3600) + "h"
             else intv = Math.round(intv/86400) + "d"
             FlexDash.set("detections/interval", intv)
+            // the plots' y-axis unit follows the range: see rateScale
+            FlexDash.set("detections/rate_unit", rateScale(TimeSeries.intervals[ix]).unit)
 
             this.ts_ix = ix
             PowerMon.setRange(range)

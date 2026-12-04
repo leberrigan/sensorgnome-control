@@ -238,10 +238,10 @@ describe('the per-tag plot', () => {
         d.tsGotTag(fsk(1, t + 2000, '0FE36401', 1))
         d.tsTagsShow()
         expect(published['detections/tags/labels']).toEqual(['0FE36401'])
-        const perHour = 3600*1000/TimeSeries.intervals[0]
+        const perBin = 60*1000/TimeSeries.intervals[0]   // the 5-min range is drawn /min
         const total = published['detections/tags/data']
             .reduce((sum, row) => sum + row[1], 0)
-        expect(total).toBeCloseTo(2*perHour, 6)         // the two good reads
+        expect(total).toBeCloseTo(2*perBin, 6)         // the two good reads
     })
 
     it('keeps a PPM and an FSK tag of the same id apart', () => {
@@ -256,7 +256,7 @@ describe('the per-tag plot', () => {
         expect(published['detections/tags/labels'].sort()).toEqual(['1234', '1234 @ 5.1'])
     })
 
-    it('publishes one row per bin and one column per tag, in per-hour units', () => {
+    it('publishes one row per bin and one column per tag, as a rate', () => {
         const d = dash()
         const interval = TimeSeries.intervals[0]        // 10s bins
         const limit = TimeSeries.limits[0]
@@ -271,8 +271,8 @@ describe('the per-tag plot', () => {
         // first field of each row is the bin's time in seconds, ascending by one bin
         expect(data[1][0] - data[0][0]).toBe(interval/1000)
         // one detection in a 10s bin is 360 detections/hour, matching the sibling plots
-        const perHour = 3600*1000/interval
-        expect(data.reduce((sum, row) => sum + row[1], 0)).toBeCloseTo(2*perHour, 6)
+        const perBin = 60*1000/interval                  // /min at this range
+        expect(data.reduce((sum, row) => sum + row[1], 0)).toBeCloseTo(2*perBin, 6)
     })
 
     it('sums a tag heard on several ports into its one series', () => {
@@ -283,10 +283,10 @@ describe('the per-tag plot', () => {
         d.tsGotTag(ppm(2, t + 5100 + 40, '1234'))       // same burst on the other port
         d.tsTagsShow()
         expect(published['detections/tags/labels']).toEqual(['1234 @ 5.1'])
-        const perHour = 3600*1000/TimeSeries.intervals[0]
+        const perBin = 60*1000/TimeSeries.intervals[0]   // the 5-min range is drawn /min
         const total = published['detections/tags/data']
             .reduce((sum, row) => sum + row[1], 0)
-        expect(total).toBeCloseTo(3*perHour, 6)        // all three detections, one series
+        expect(total).toBeCloseTo(3*perBin, 6)        // all three detections, one series
     })
 
     it('draws the busiest tags when more are heard than a plot can tell apart', () => {
@@ -358,5 +358,58 @@ describe('bounds on what is kept', () => {
         d.tsGotTag(ppm(1, Date.now(), '1234'))         // an hour later, on its own
         expect(d.ppmInterval('1234')).toBe('5.1')
         expect(d.ppmIsInvalid('1234')).toBe(false)
+    })
+})
+
+// The counts are drawn as a rate, and which rate has to match what the y-axis claims:
+// the number and its unit are published separately (the data path, and
+// detections/rate_unit that the plots' left_unit is bound to), so a change to one that
+// misses the other would silently mislabel every plot.
+describe('the rate the counts are drawn as', () => {
+    // the range buttons, driven as the dashboard drives them
+    function setRange(range) {
+        const d = dash()
+        d.tsRefresh = () => {}                         // the real one needs the device's series
+        global.PowerMon = { setRange: () => {} }
+        d.handle_dash_detection_range(range)
+        clearInterval(d.tsRefreshInterval)             // handle_dash_detection_range starts one
+        return d
+    }
+
+    it('says per minute over the 5-minute range, whose bins are 10 seconds', () => {
+        setRange('5mins')
+        expect(published['detections/rate_unit']).toBe('/min')
+    })
+
+    it('says per hour over the longer ranges', () => {
+        for (const range of ['hour', 'day', 'month', 'year']) {
+            setRange(range)
+            expect(published['detections/rate_unit']).toBe('/hr')
+        }
+    })
+
+    it('scales a single detection to the unit it just published', () => {
+        // one tag heard twice 10s apart: 2 detections, and at /min over 10s bins each one
+        // stands for 6 a minute. Per hour it would have drawn a spike of 360.
+        const d = dash()
+        const t = Date.now() - 20000
+        d.tsGotTag(ppm(1, t, '1234'))
+        d.tsGotTag(ppm(1, t + 10000, '1234'))
+        d.tsTagsShow()
+        const total = published['detections/tags/data'].reduce((sum, row) => sum + row[1], 0)
+        expect(total).toBeCloseTo(2 * 60*1000/TimeSeries.intervals[0], 6)
+        expect(total).toBeCloseTo(12, 6)
+    })
+
+    it('scales the same detections differently over a wider bin', () => {
+        // the day range's bins are an hour wide, so per hour IS the count
+        const d = dash()
+        d.ts_ix = 2
+        const t = Date.now() - 60000
+        d.tsGotTag(ppm(1, t, '1234'))
+        d.tsGotTag(ppm(1, t + 10000, '1234'))
+        d.tsTagsShow()
+        const total = published['detections/tags/data'].reduce((sum, row) => sum + row[1], 0)
+        expect(total).toBeCloseTo(2, 6)
     })
 })

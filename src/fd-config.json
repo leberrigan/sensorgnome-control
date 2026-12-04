@@ -528,12 +528,12 @@
           "left"
         ],
         "popup_info": "Display Lotek tag detections for tags that are in the local tag database.",
-        "left_unit": "/hr",
         "left_min": 0
       },
       "dynamic": {
         "data": "detections/lotek-tags/data",
-        "labels": "detections/lotek-tags/labels"
+        "labels": "detections/lotek-tags/labels",
+        "left_unit": "detections/rate_unit"
       },
       "id": "w09712",
       "output": null
@@ -1595,13 +1595,13 @@
           "left"
         ],
         "popup_info": "",
-        "left_unit": "/hr",
         "left_min": 0,
         "left_decimals": 0
       },
       "dynamic": {
         "data": "detections/ctt-tags/data",
-        "labels": "detections/ctt-tags/labels"
+        "labels": "detections/ctt-tags/labels",
+        "left_unit": "detections/rate_unit"
       },
       "id": "w07258",
       "output": null
@@ -1699,12 +1699,12 @@
           "left"
         ],
         "popup_info": "Display pulses received by the FCD or RTL-SDR radios. It takes a burst of 4 pulses to make a tag detection, and in addition two bursts are required so the inter-burst interval can be measured. The two bursts must be consecutive or have a one burst gap.",
-        "left_unit": "/hr",
         "left_min": 0
       },
       "dynamic": {
         "data": "detections/lotek-pulses/data",
-        "labels": "detections/lotek-pulses/labels"
+        "labels": "detections/lotek-pulses/labels",
+        "left_unit": "detections/rate_unit"
       },
       "id": "w09240",
       "output": null
@@ -3467,7 +3467,8 @@
       "dynamic": {
         "data": "detections/ctt-validated_tags/data",
         "labels": "detections/ctt-validated_tags/labels",
-        "span_gaps": "detections/ctt-validated_tags/labels"
+        "span_gaps": "detections/ctt-validated_tags/labels",
+        "left_unit": "detections/rate_unit"
       },
       "id": "w03572"
     },
@@ -3525,6 +3526,20 @@
       },
       "dynamic": {},
       "id": "w05568"
+    },
+    "w01295": {
+      "kind": "TimePlot",
+      "rows": 3,
+      "cols": 3,
+      "static": {
+        "title": "Detections of all tags"
+      },
+      "dynamic": {
+        "span_gaps": "detections/tags/labels",
+        "labels": "detections/tags/labels",
+        "data": "detections/tags/data"
+      },
+      "id": "w01295"
     }
   },
   "grids": {
@@ -3586,6 +3601,7 @@
         "w08212",
         "w05568",
         "w09262",
+        "w01295",
         "w02709",
         "w09205",
         "w01018"
